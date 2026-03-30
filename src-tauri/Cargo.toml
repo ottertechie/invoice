@@ -6,7 +6,7 @@ authors = ["North Parade LLC"]
 edition = "2021"
 
 [build-dependencies]
-tauri-build = { version = "2.0.0" }
+tauri-build = { version = "2.0.0", features = [] }
 
 [dependencies]
 tauri = { version = "2.0.0", features = [] }
@@ -16,7 +16,7 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 thiserror = "1"
 chrono = { version = "0.4", features = ["clock"] }
 printpdf = { version = "0.7", features = ["embedded_images"] }
-image = "0.25"
+image = "0.24"
 opener = "0.7"
 zip = "2"
 walkdir = "2"
