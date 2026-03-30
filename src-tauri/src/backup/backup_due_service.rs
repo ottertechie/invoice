@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Local, NaiveTime, TimeZone, Utc, Weekday};
+use chrono::{DateTime, Datelike, Local, NaiveTime, Utc, Weekday};
 
 pub fn weekday_from_string(value: &str) -> Option<Weekday> {
     match value {
