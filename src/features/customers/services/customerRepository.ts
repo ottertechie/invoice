@@ -1,0 +1,17 @@
+import { createCustomer, listCustomers } from '../../../lib/db/tauriDb';
+import { Customer } from '../../../lib/types/entities';
+
+export async function searchCustomers(searchText: string): Promise<Customer[]> {
+  return listCustomers(searchText);
+}
+
+export async function addCustomer(input: {
+  businessName: string;
+  billingAddress1: string;
+  city: string;
+  state: string;
+  zip: string;
+  email?: string;
+}): Promise<Customer> {
+  return createCustomer(input);
+}
