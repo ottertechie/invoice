@@ -813,7 +813,7 @@ fn record_payment(app: tauri::AppHandle, input: PaymentInput) -> Result<InvoiceD
     let mut connection = Connection::open(db_path(&app)?)?;
     let transaction = connection.transaction()?;
 
-    let mut invoice = transaction.query_row(
+    let invoice = transaction.query_row(
         "SELECT id, status, due_date, total_cents FROM invoices WHERE id = ?1",
         [input.invoice_id],
         |row| {
@@ -1312,6 +1312,725 @@ fn sqlite_snapshot(app_data_dir: &PathBuf, db_path: &PathBuf) -> Result<(), AppE
             }))
         })
         .unwrap_or(serde_json::json!({}));
+
+    fs::write(
+        settings_dump,
+        serde_json::to_string_pretty(&settings_json).map_err(|err| {
+            AppError::Validation(format!("Unable to serialize settings snapshot: {err}"))
+        })?,
+    )?;
+
+    Ok(())
+}
+
+fn load_backup_status_view(connection: &Connection) -> Result<BackupStatusView, AppError> {
+    ensure_default_settings(connection)?;
+
+    let (enabled, network_path, day_of_week, time_local, retention_count) = connection.query_row(
+        "SELECT backup_enabled, backup_network_path, backup_day_of_week, backup_time_local, backup_retention_count FROM app_settings WHERE id = 1",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        },
+    )?;
+
+    let (last_status, last_started, last_completed, last_error) = connection
+        .query_row(
+            "SELECT status, started_at, completed_at, error_message FROM backup_logs ORDER BY id DESC LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .map(|(status, started, completed, err)| (Some(status), Some(started), completed, err))
+        .unwrap_or((None, None, None, None));
+
+    let last_success = connection
+        .query_row(
+            "SELECT completed_at FROM backup_logs WHERE status = 'success' ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .unwrap_or(None);
+
+    let backup_due_now = match (&day_of_week, &time_local) {
+        (Some(day), Some(time)) => {
+            backup_due(enabled == 1, day, time, last_success.as_deref()).unwrap_or(false)
+        }
+        _ => false,
+    };
+
+    Ok(BackupStatusView {
+        backup_enabled: enabled == 1,
+        backup_network_path: network_path,
+        backup_day_of_week: day_of_week,
+        backup_time_local: time_local,
+        backup_retention_count: retention_count,
+        last_backup_status: last_status,
+        last_backup_started_at: last_started,
+        last_backup_completed_at: last_completed,
+        last_backup_error: last_error,
+        backup_due: backup_due_now,
+    })
+}
+
+fn execute_backup(app: &tauri::AppHandle) -> Result<BackupRunSummary, AppError> {
+    let sqlite_path = db_path(app)?;
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| AppError::DirectoryUnavailable)?;
+
+    let connection = Connection::open(&sqlite_path)?;
+    ensure_default_settings(&connection)?;
+
+    let (destination_path, retention_count) = connection.query_row(
+        "SELECT COALESCE(backup_network_path, ''), backup_retention_count FROM app_settings WHERE id = 1",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+
+    if destination_path.trim().is_empty() {
+        return Err(AppError::Validation(
+            "Backup destination is required before running backup".to_string(),
+        ));
+    }
+
+    validate_destination(&destination_path).map_err(AppError::Validation)?;
+
+    let started_at = chrono::Utc::now().to_rfc3339();
+    connection.execute(
+        "INSERT INTO backup_logs(started_at, status) VALUES(?1, 'running')",
+        [started_at],
+    )?;
+    let log_id = connection.last_insert_rowid();
+
+    let result = (|| -> Result<BackupRunSummary, AppError> {
+        sqlite_snapshot(&app_data_dir, &sqlite_path)?;
+        let destination = PathBuf::from(&destination_path);
+
+        let (archive_path, backup_filename) =
+            run_backup_archive(&app_data_dir, &sqlite_path, &destination)
+                .map_err(AppError::Validation)?;
+
+        let metadata = fs::metadata(&archive_path)?;
+        let deleted_old =
+            apply_retention(&destination, retention_count).map_err(AppError::Validation)?;
+
+        Ok(BackupRunSummary {
+            status: "success".to_string(),
+            backup_filename: Some(backup_filename),
+            destination_path: Some(destination_path.clone()),
+            file_size_bytes: Some(metadata.len() as i64),
+            deleted_old_count: Some(deleted_old),
+            error_message: None,
+        })
+    })();
+
+    match result {
+        Ok(summary) => {
+            connection.execute(
+                "UPDATE backup_logs SET completed_at = ?1, destination_path = ?2, backup_filename = ?3, status = 'success', file_size_bytes = ?4 WHERE id = ?5",
+                params![chrono::Utc::now().to_rfc3339(), summary.destination_path, summary.backup_filename, summary.file_size_bytes, log_id],
+            )?;
+            Ok(summary)
+        }
+        Err(err) => {
+            let message = err.to_string();
+            let _ = connection.execute(
+                "UPDATE backup_logs SET completed_at = ?1, destination_path = ?2, status = 'failed', error_message = ?3 WHERE id = ?4",
+                params![chrono::Utc::now().to_rfc3339(), destination_path, message, log_id],
+            );
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+fn get_backup_status(app: tauri::AppHandle) -> Result<BackupStatusView, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    load_backup_status_view(&connection)
+}
+
+#[tauri::command]
+fn save_backup_settings(
+    app: tauri::AppHandle,
+    input: BackupSettingsInput,
+) -> Result<BackupStatusView, AppError> {
+    if input.backup_retention_count <= 0 {
+        return Err(AppError::Validation(
+            "Backup retention count must be greater than zero".to_string(),
+        ));
+    }
+
+    if input.backup_enabled {
+        validate_destination(&input.backup_network_path).map_err(AppError::Validation)?;
+    }
+
+    let connection = Connection::open(db_path(&app)?)?;
+    ensure_default_settings(&connection)?;
+    connection.execute(
+        "UPDATE app_settings SET
+            backup_enabled = ?1,
+            backup_network_path = NULLIF(?2,''),
+            backup_day_of_week = NULLIF(?3,''),
+            backup_time_local = NULLIF(?4,''),
+            backup_retention_count = ?5,
+            updated_at = datetime('now')
+         WHERE id = 1",
+        params![
+            if input.backup_enabled { 1 } else { 0 },
+            input.backup_network_path,
+            input.backup_day_of_week,
+            input.backup_time_local,
+            input.backup_retention_count,
+        ],
+    )?;
+
+    load_backup_status_view(&connection)
+}
+
+#[tauri::command]
+fn test_backup_destination(path: String) -> Result<bool, AppError> {
+    validate_destination(&path).map_err(AppError::Validation)?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn list_backup_logs(app: tauri::AppHandle) -> Result<Vec<BackupLogRecord>, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    let mut statement = connection.prepare(
+        "SELECT id, started_at, completed_at, destination_path, backup_filename, status, error_message, file_size_bytes FROM backup_logs ORDER BY id DESC LIMIT 50",
+    )?;
+
+    let rows = statement
+        .query_map([], |row| {
+            Ok(BackupLogRecord {
+                id: row.get(0)?,
+                started_at: row.get(1)?,
+                completed_at: row.get(2)?,
+                destination_path: row.get(3)?,
+                backup_filename: row.get(4)?,
+                status: row.get(5)?,
+                error_message: row.get(6)?,
+                file_size_bytes: row.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(rows)
+}
+
+#[tauri::command]
+fn run_backup_now(app: tauri::AppHandle) -> Result<BackupRunSummary, AppError> {
+    execute_backup(&app)
+}
+
+#[tauri::command]
+fn run_scheduled_backup_if_due(
+    app: tauri::AppHandle,
+) -> Result<Option<BackupRunSummary>, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    let status = load_backup_status_view(&connection)?;
+    if status.backup_due {
+        drop(connection);
+        return execute_backup(&app).map(Some);
+    }
+
+    Ok(None)
+}
+
+fn month_range(year: i32, month: u32) -> Result<(String, String), AppError> {
+    if !(1..=12).contains(&month) {
+        return Err(AppError::Validation("Month must be 1-12".to_string()));
+    }
+
+    let start = format!("{year:04}-{month:02}-01");
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+
+    Ok((start, format!("{next_year:04}-{next_month:02}-01")))
+}
+
+fn build_report_bundle(
+    connection: &Connection,
+    input: &ReportInput,
+) -> Result<ReportBundle, AppError> {
+    let (start_date, next_month_start) = month_range(input.year, input.month)?;
+
+    let billing = connection.query_row(
+        "SELECT
+            COUNT(*) AS invoice_count,
+            COALESCE(SUM(total_cents),0) AS total_billed_cents,
+            COALESCE(SUM(payments_total_cents),0) AS total_paid_cents,
+            COALESCE(SUM(CASE WHEN balance_due_cents > 0 AND status <> 'Void' THEN balance_due_cents ELSE 0 END),0) AS total_unpaid_cents,
+            COALESCE(SUM(CASE WHEN due_date < ?3 AND balance_due_cents > 0 AND status NOT IN ('Void','Draft') THEN balance_due_cents ELSE 0 END),0) AS overdue_cents,
+            COALESCE(SUM(CASE WHEN status = 'Void' THEN total_cents ELSE 0 END),0) AS void_total_cents
+         FROM invoices
+         WHERE invoice_date >= ?1 AND invoice_date < ?2",
+        params![start_date, next_month_start, input.as_of_date],
+        |row| {
+            Ok(MonthlyBillingSummary {
+                invoice_count: row.get(0)?,
+                total_billed_cents: row.get(1)?,
+                total_paid_cents: row.get(2)?,
+                total_unpaid_cents: row.get(3)?,
+                overdue_cents: row.get(4)?,
+                void_total_cents: row.get(5)?,
+            })
+        },
+    )?;
+
+    let tax = connection.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN tax_treatment = 'RATE_100' THEN taxable_subtotal_cents ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN tax_treatment = 'RATE_100' THEN tax_cents ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN tax_treatment = 'RATE_635' THEN taxable_subtotal_cents ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN tax_treatment = 'RATE_635' THEN tax_cents ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN tax_treatment = 'NON_TAXABLE' THEN subtotal_cents ELSE 0 END),0),
+            COALESCE(SUM(total_cents),0),
+            COALESCE(SUM(payments_total_cents),0)
+         FROM invoices
+         WHERE invoice_date >= ?1 AND invoice_date < ?2",
+        params![start_date, next_month_start],
+        |row| {
+            Ok(MonthlyTaxSummary {
+                taxable_sales_100_cents: row.get(0)?,
+                tax_collected_100_cents: row.get(1)?,
+                taxable_sales_635_cents: row.get(2)?,
+                tax_collected_635_cents: row.get(3)?,
+                non_taxable_sales_cents: row.get(4)?,
+                total_invoiced_cents: row.get(5)?,
+                total_payments_received_cents: row.get(6)?,
+            })
+        },
+    )?;
+
+    let mut aging_stmt = connection.prepare(
+        "SELECT
+            CASE
+                WHEN julianday(?1) - julianday(due_date) <= 0 THEN 'Current'
+                WHEN julianday(?1) - julianday(due_date) <= 30 THEN '1-30'
+                WHEN julianday(?1) - julianday(due_date) <= 60 THEN '31-60'
+                WHEN julianday(?1) - julianday(due_date) <= 90 THEN '61-90'
+                ELSE '90+'
+            END AS bucket,
+            COALESCE(SUM(balance_due_cents),0) AS balance_due_cents,
+            COUNT(*) AS invoice_count
+         FROM invoices
+         WHERE invoice_date >= ?2 AND invoice_date < ?3
+           AND balance_due_cents > 0
+           AND status NOT IN ('Void', 'Draft')
+         GROUP BY bucket
+         ORDER BY CASE bucket
+            WHEN 'Current' THEN 1
+            WHEN '1-30' THEN 2
+            WHEN '31-60' THEN 3
+            WHEN '61-90' THEN 4
+            ELSE 5
+         END",
+    )?;
+    let aging = aging_stmt
+        .query_map(
+            params![input.as_of_date, start_date, next_month_start],
+            |row| {
+                Ok(AgingBucketRow {
+                    bucket: row.get(0)?,
+                    balance_due_cents: row.get(1)?,
+                    invoice_count: row.get(2)?,
+                })
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut customer_stmt = connection.prepare(
+        "SELECT
+            billing_name_snapshot,
+            COUNT(*) AS invoice_count,
+            COALESCE(SUM(total_cents),0) AS total_billed_cents,
+            COALESCE(SUM(payments_total_cents),0) AS total_paid_cents,
+            COALESCE(SUM(balance_due_cents),0) AS outstanding_cents
+         FROM invoices
+         WHERE invoice_date >= ?1 AND invoice_date < ?2
+         GROUP BY billing_name_snapshot
+         ORDER BY billing_name_snapshot ASC",
+    )?;
+    let customers = customer_stmt
+        .query_map(params![start_date, next_month_start], |row| {
+            Ok(CustomerSummaryRow {
+                customer_name: row.get(0)?,
+                invoice_count: row.get(1)?,
+                total_billed_cents: row.get(2)?,
+                total_paid_cents: row.get(3)?,
+                outstanding_cents: row.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut software_stmt = connection.prepare(
+        "SELECT
+            software_type,
+            COUNT(*) AS invoice_count,
+            COALESCE(SUM(total_cents),0) AS total_billed_cents,
+            COALESCE(SUM(payments_total_cents),0) AS total_paid_cents,
+            COALESCE(SUM(balance_due_cents),0) AS outstanding_cents
+         FROM invoices
+         WHERE invoice_date >= ?1 AND invoice_date < ?2
+         GROUP BY software_type
+         ORDER BY software_type ASC",
+    )?;
+    let software_types = software_stmt
+        .query_map(params![start_date, next_month_start], |row| {
+            Ok(SoftwareTypeSummaryRow {
+                software_type: row.get(0)?,
+                invoice_count: row.get(1)?,
+                total_billed_cents: row.get(2)?,
+                total_paid_cents: row.get(3)?,
+                outstanding_cents: row.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ReportBundle {
+        billing,
+        tax,
+        aging,
+        customers,
+        software_types,
+    })
+}
+
+#[tauri::command]
+fn get_report_bundle(app: tauri::AppHandle, input: ReportInput) -> Result<ReportBundle, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    build_report_bundle(&connection, &input)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EmailSettings {
+    subject_template: String,
+    body_template: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmailSettingsInput {
+    subject_template: String,
+    body_template: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrepareEmailResult {
+    recipient: String,
+    subject: String,
+    body: String,
+    mail_client_opened: bool,
+    attachment_automated: bool,
+    pdf_opened_for_manual_attach: bool,
+    note: String,
+}
+
+fn default_email_subject() -> String {
+    "Invoice {{invoiceNumber}} from North Parade".to_string()
+}
+
+fn default_email_body() -> String {
+    "Hi {{customerName}},
+
+Please find invoice {{invoiceNumber}} attached.
+Due date: {{dueDate}}
+Total: {{total}}
+Balance due: {{balanceDue}}
+
+Thank you."
+        .to_string()
+}
+
+fn load_email_settings(connection: &Connection) -> Result<EmailSettings, AppError> {
+    ensure_default_settings(connection)?;
+    let (subject, body) = connection.query_row(
+        "SELECT email_subject_template, email_body_template FROM app_settings WHERE id = 1",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        },
+    )?;
+
+    Ok(EmailSettings {
+        subject_template: subject.unwrap_or_else(default_email_subject),
+        body_template: body.unwrap_or_else(default_email_body),
+    })
+}
+
+fn interpolate_template(template: &str, replacements: &[(&str, String)]) -> String {
+    replacements
+        .iter()
+        .fold(template.to_string(), |acc, (key, value)| {
+            acc.replace(key, value)
+        })
+}
+
+#[tauri::command]
+fn get_email_settings(app: tauri::AppHandle) -> Result<EmailSettings, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    load_email_settings(&connection)
+}
+
+#[tauri::command]
+fn save_email_settings(
+    app: tauri::AppHandle,
+    input: EmailSettingsInput,
+) -> Result<EmailSettings, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    ensure_default_settings(&connection)?;
+    connection.execute(
+        "UPDATE app_settings SET email_subject_template = NULLIF(?1, ''), email_body_template = NULLIF(?2, ''), updated_at = datetime('now') WHERE id = 1",
+        params![input.subject_template, input.body_template],
+    )?;
+
+    load_email_settings(&connection)
+}
+
+#[tauri::command]
+fn prepare_invoice_email(
+    app: tauri::AppHandle,
+    invoice_id: i64,
+) -> Result<PrepareEmailResult, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    let invoice = connection.query_row(
+        "SELECT invoice_number, billing_name_snapshot, COALESCE(billing_email_snapshot, ''), due_date, total_cents, balance_due_cents, pdf_path FROM invoices WHERE id = ?1",
+        [invoice_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        },
+    )?;
+
+    let settings = load_email_settings(&connection)?;
+    let total = format!("${:.2}", invoice.4 as f64 / 100.0);
+    let balance = format!("${:.2}", invoice.5 as f64 / 100.0);
+
+    let replacements = [
+        ("{{invoiceNumber}}", invoice.0.clone()),
+        ("{{customerName}}", invoice.1.clone()),
+        ("{{dueDate}}", invoice.3.clone()),
+        ("{{total}}", total),
+        ("{{balanceDue}}", balance),
+    ];
+
+    let subject = interpolate_template(&settings.subject_template, &replacements);
+    let body = interpolate_template(&settings.body_template, &replacements);
+
+    let recipient = invoice.2.trim().to_string();
+    let mailto = format!(
+        "mailto:{}?subject={}&body={}",
+        urlencoding::encode(&recipient),
+        urlencoding::encode(&subject),
+        urlencoding::encode(&body)
+    );
+
+    opener::open(mailto)
+        .map_err(|err| AppError::Validation(format!("Unable to open mail client: {err}")))?;
+
+    let mut pdf_opened = false;
+    if let Some(path) = invoice.6 {
+        if !path.trim().is_empty() && PathBuf::from(&path).exists() {
+            let _ = opener::open(path);
+            pdf_opened = true;
+        }
+    }
+
+    connection.execute(
+        "UPDATE invoices SET last_emailed_at = datetime('now'), updated_at = datetime('now') WHERE id = ?1",
+        [invoice_id],
+    )?;
+    connection.execute(
+        "INSERT INTO invoice_events(invoice_id, event_type, event_timestamp, event_note) VALUES(?1, 'email_prepared', datetime('now'), 'Email draft prepared')",
+        [invoice_id],
+    )?;
+
+    Ok(PrepareEmailResult {
+        recipient,
+        subject,
+        body,
+        mail_client_opened: true,
+        attachment_automated: false,
+        pdf_opened_for_manual_attach: pdf_opened,
+        note: if pdf_opened {
+            "Mail client opened and invoice PDF opened for manual attachment.".to_string()
+        } else {
+            "Mail client opened. Generate/open the invoice PDF to attach manually.".to_string()
+        },
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CsvExportInput {
+    kind: String,
+    year: i32,
+    month: u32,
+    as_of_date: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CsvExportResult {
+    file_path: String,
+    kind: String,
+}
+
+fn escape_csv(value: &str) -> String {
+    if value.contains(',') || value.contains('"') || value.contains('\n') {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+#[tauri::command]
+fn export_report_csv(
+    app: tauri::AppHandle,
+    input: CsvExportInput,
+) -> Result<CsvExportResult, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    let report_input = ReportInput {
+        year: input.year,
+        month: input.month,
+        as_of_date: input.as_of_date.clone(),
+    };
+    let bundle = build_report_bundle(&connection, &report_input)?;
+
+    let mut lines = Vec::<String>::new();
+    match input.kind.as_str() {
+        "monthly_billing" => {
+            lines.push("metric,value".to_string());
+            lines.push(format!("invoice_count,{}", bundle.billing.invoice_count));
+            lines.push(format!(
+                "total_billed_cents,{}",
+                bundle.billing.total_billed_cents
+            ));
+            lines.push(format!(
+                "total_paid_cents,{}",
+                bundle.billing.total_paid_cents
+            ));
+            lines.push(format!(
+                "total_unpaid_cents,{}",
+                bundle.billing.total_unpaid_cents
+            ));
+            lines.push(format!("overdue_cents,{}", bundle.billing.overdue_cents));
+            lines.push(format!(
+                "void_total_cents,{}",
+                bundle.billing.void_total_cents
+            ));
+        }
+        "monthly_tax" => {
+            lines.push("metric,value".to_string());
+            lines.push(format!(
+                "taxable_sales_100_cents,{}",
+                bundle.tax.taxable_sales_100_cents
+            ));
+            lines.push(format!(
+                "tax_collected_100_cents,{}",
+                bundle.tax.tax_collected_100_cents
+            ));
+            lines.push(format!(
+                "taxable_sales_635_cents,{}",
+                bundle.tax.taxable_sales_635_cents
+            ));
+            lines.push(format!(
+                "tax_collected_635_cents,{}",
+                bundle.tax.tax_collected_635_cents
+            ));
+            lines.push(format!(
+                "non_taxable_sales_cents,{}",
+                bundle.tax.non_taxable_sales_cents
+            ));
+            lines.push(format!(
+                "total_invoiced_cents,{}",
+                bundle.tax.total_invoiced_cents
+            ));
+            lines.push(format!(
+                "total_payments_received_cents,{}",
+                bundle.tax.total_payments_received_cents
+            ));
+        }
+        "aging" => {
+            lines.push("bucket,invoice_count,balance_due_cents".to_string());
+            for row in bundle.aging {
+                lines.push(format!(
+                    "{},{},{}",
+                    escape_csv(&row.bucket),
+                    row.invoice_count,
+                    row.balance_due_cents
+                ));
+            }
+        }
+        "customer_summary" => {
+            lines.push(
+                "customer_name,invoice_count,total_billed_cents,total_paid_cents,outstanding_cents"
+                    .to_string(),
+            );
+            for row in bundle.customers {
+                lines.push(format!(
+                    "{},{},{},{},{}",
+                    escape_csv(&row.customer_name),
+                    row.invoice_count,
+                    row.total_billed_cents,
+                    row.total_paid_cents,
+                    row.outstanding_cents
+                ));
+            }
+        }
+        _ => {
+            return Err(AppError::Validation(format!(
+                "Unsupported export kind: {}",
+                input.kind
+            )));
+        }
+    }
+
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| AppError::DirectoryUnavailable)?;
+    let export_dir = app_data_dir.join("exports");
+    fs::create_dir_all(&export_dir)?;
+
+    let file_name = format!(
+        "report-{}-{:04}-{:02}-{}.csv",
+        input.kind,
+        input.year,
+        input.month,
+        chrono::Utc::now().format("%Y%m%d%H%M%S")
+    );
+    let path = export_dir.join(file_name);
 
     fs::write(&path, lines.join("\n"))?;
 
