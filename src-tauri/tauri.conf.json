@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "North Parade Invoice Manager",
+  "version": "0.1.0",
+  "identifier": "com.northparade.invoice",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "North Parade Invoice Manager",
+        "width": 1240,
+        "height": 860
+      }
+    ]
+  }
+}

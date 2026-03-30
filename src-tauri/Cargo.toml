@@ -1,0 +1,23 @@
+[package]
+name = "north_parade_invoice_manager"
+version = "0.4.0"
+description = "North Parade Invoice Manager"
+authors = ["North Parade LLC"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2.0.0" }
+
+[dependencies]
+tauri = { version = "2.0.0", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.31", features = ["bundled"] }
+thiserror = "1"
+chrono = { version = "0.4", features = ["clock"] }
+printpdf = "0.7"
+image = "0.25"
+opener = "0.7"
+zip = "2"
+walkdir = "2"
+urlencoding = "2"
