@@ -1,6 +1,6 @@
 use std::{fs::File, io::BufWriter, path::PathBuf};
 
-use image::ImageReader;
+use image::io::Reader as ImageReader;
 use printpdf::{BuiltinFont, Image, ImageTransform, Mm, PdfDocument};
 
 use super::pdf_invoice_template::InvoicePdfTemplateData;
