@@ -37,17 +37,14 @@ fn wrap_text(input: &str, max_chars: usize) -> Vec<String> {
 
 fn draw_separator(layer: &printpdf::PdfLayerReference, y: f64) {
     let points = vec![
-        (Point::new(Mm(14.0), Mm(y)), false),
-        (Point::new(Mm(196.0), Mm(y)), false),
+        (Point::new(Mm(14.0_f32), Mm(y as f32)), false),
+        (Point::new(Mm(196.0_f32), Mm(y as f32)), false),
     ];
     let line = Line {
         points,
         is_closed: false,
-        has_fill: false,
-        has_stroke: true,
-        is_clipping_path: false,
     };
-    layer.add_shape(line);
+    layer.add_line(line);
 }
 
 pub fn render_invoice_pdf(
@@ -56,8 +53,8 @@ pub fn render_invoice_pdf(
 ) -> Result<(), String> {
     let (doc, page1, layer1) = PdfDocument::new(
         &format!("Invoice {}", data.invoice_number),
-        Mm(210.0),
-        Mm(297.0),
+        Mm(210.0_f32),
+        Mm(297.0_f32),
         "Invoice",
     );
 
@@ -87,12 +84,12 @@ pub fn render_invoice_pdf(
                     image.add_to_layer(
                         layer.clone(),
                         ImageTransform {
-                            translate_x: Some(Mm(14.0)),
-                            translate_y: Some(Mm(logo_top_y - rendered_height)),
+                            translate_x: Some(Mm(14.0_f32)),
+                            translate_y: Some(Mm((logo_top_y - rendered_height) as f32)),
                             rotate: None,
-                            scale_x: Some(scale),
-                            scale_y: Some(scale),
-                            dpi: Some(dpi),
+                            scale_x: Some(scale as f32),
+                            scale_y: Some(scale as f32),
+                            dpi: Some(dpi as f32),
                         },
                     );
                     header_left_y = (logo_top_y - rendered_height - 6.0).max(250.0);
@@ -104,61 +101,61 @@ pub fn render_invoice_pdf(
     layer.use_text(
         &data.business_name,
         13.0,
-        Mm(14.0),
-        Mm(header_left_y),
+        Mm(14.0_f32),
+        Mm(header_left_y as f32),
         &bold_font,
     );
     let mut business_y = header_left_y - 6.0;
     for line in &data.business_address_lines {
-        layer.use_text(line, 9.0, Mm(14.0), Mm(business_y), &regular_font);
+        layer.use_text(line, 9.0, Mm(14.0_f32), Mm(business_y as f32), &regular_font);
         business_y -= 4.5;
     }
 
-    layer.use_text("INVOICE", 24.0, Mm(146.0), Mm(282.0), &bold_font);
+    layer.use_text("INVOICE", 24.0, Mm(146.0_f32), Mm(282.0_f32), &bold_font);
     layer.use_text(
         format!("Invoice #: {}", data.invoice_number),
         9.5,
-        Mm(136.0),
-        Mm(272.0),
+        Mm(136.0_f32),
+        Mm(272.0_f32),
         &regular_font,
     );
     layer.use_text(
         format!("Invoice Date: {}", data.invoice_date),
         9.5,
-        Mm(136.0),
-        Mm(266.0),
+        Mm(136.0_f32),
+        Mm(266.0_f32),
         &regular_font,
     );
     layer.use_text(
         format!("Due Date: {}", data.due_date),
         9.5,
-        Mm(136.0),
-        Mm(260.0),
+        Mm(136.0_f32),
+        Mm(260.0_f32),
         &regular_font,
     );
     layer.use_text(
         format!("Software Type: {}", data.software_type),
         9.5,
-        Mm(136.0),
-        Mm(254.0),
+        Mm(136.0_f32),
+        Mm(254.0_f32),
         &regular_font,
     );
 
     draw_separator(&layer, 248.0);
 
-    layer.use_text("Bill To", 10.5, Mm(14.0), Mm(242.0), &bold_font);
+    layer.use_text("Bill To", 10.5, Mm(14.0_f32), Mm(242.0_f32), &bold_font);
     let mut bill_y = 236.0;
     for line in &data.bill_to_lines {
-        layer.use_text(line, 9.0, Mm(14.0), Mm(bill_y), &regular_font);
+        layer.use_text(line, 9.0, Mm(14.0_f32), Mm(bill_y as f32), &regular_font);
         bill_y -= 4.5;
     }
 
     let table_top = 205.0;
     draw_separator(&layer, table_top + 3.0);
-    layer.use_text("Description", 10.0, Mm(14.0), Mm(table_top), &bold_font);
-    layer.use_text("Qty", 10.0, Mm(122.0), Mm(table_top), &bold_font);
-    layer.use_text("Unit Price", 10.0, Mm(142.0), Mm(table_top), &bold_font);
-    layer.use_text("Amount", 10.0, Mm(176.0), Mm(table_top), &bold_font);
+    layer.use_text("Description", 10.0, Mm(14.0_f32), Mm(table_top as f32), &bold_font);
+    layer.use_text("Qty", 10.0, Mm(122.0_f32), Mm(table_top as f32), &bold_font);
+    layer.use_text("Unit Price", 10.0, Mm(142.0_f32), Mm(table_top as f32), &bold_font);
+    layer.use_text("Amount", 10.0, Mm(176.0_f32), Mm(table_top as f32), &bold_font);
     draw_separator(&layer, table_top - 2.5);
 
     let mut row_y = table_top - 9.0;
@@ -175,33 +172,33 @@ pub fn render_invoice_pdf(
         }
 
         if let Some(first) = description_lines.first() {
-            layer.use_text(first, 9.0, Mm(14.0), Mm(row_y), &regular_font);
+            layer.use_text(first, 9.0, Mm(14.0_f32), Mm(row_y as f32), &regular_font);
         }
 
         for (idx, line) in description_lines.iter().enumerate().skip(1) {
             let continuation_y = row_y - (idx as f64 * 4.0);
-            layer.use_text(line, 8.5, Mm(14.0), Mm(continuation_y), &regular_font);
+            layer.use_text(line, 8.5, Mm(14.0_f32), Mm(continuation_y as f32), &regular_font);
         }
 
         layer.use_text(
             &line_item.quantity,
             9.0,
-            Mm(122.0),
-            Mm(row_y),
+            Mm(122.0_f32),
+            Mm(row_y as f32),
             &regular_font,
         );
         layer.use_text(
             cents_to_currency(line_item.unit_price_cents),
             9.0,
-            Mm(142.0),
-            Mm(row_y),
+            Mm(142.0_f32),
+            Mm(row_y as f32),
             &regular_font,
         );
         layer.use_text(
             cents_to_currency(line_item.line_subtotal_cents),
             9.0,
-            Mm(176.0),
-            Mm(row_y),
+            Mm(176.0_f32),
+            Mm(row_y as f32),
             &regular_font,
         );
 
@@ -218,8 +215,8 @@ pub fn render_invoice_pdf(
                 layer.use_text(
                     line,
                     8.0,
-                    Mm(19.0),
-                    Mm(discount_y - (idx as f64 * 3.8)),
+                    Mm(19.0_f32),
+                    Mm((discount_y - (idx as f64 * 3.8)) as f32),
                     &regular_font,
                 );
             }
@@ -236,8 +233,8 @@ pub fn render_invoice_pdf(
     layer.use_text(
         "Notes / Payment Terms",
         10.0,
-        Mm(14.0),
-        Mm(notes_title_y),
+        Mm(14.0_f32),
+        Mm(notes_title_y as f32),
         &bold_font,
     );
     if let Some(notes) = &data.notes {
@@ -245,8 +242,8 @@ pub fn render_invoice_pdf(
             layer.use_text(
                 line,
                 8.5,
-                Mm(14.0),
-                Mm(notes_body_start - (idx as f64 * 4.0)),
+                Mm(14.0_f32),
+                Mm((notes_body_start - (idx as f64 * 4.0)) as f32),
                 &regular_font,
             );
         }
@@ -284,8 +281,8 @@ pub fn render_invoice_pdf(
     for (label, value, emphasize) in total_rows {
         let font = if emphasize { &bold_font } else { &regular_font };
         let size = if emphasize { 10.5 } else { 9.5 };
-        layer.use_text(label, size, Mm(totals_label_x), Mm(totals_y), font);
-        layer.use_text(value, size, Mm(totals_value_x), Mm(totals_y), font);
+        layer.use_text(label, size, Mm(totals_label_x as f32), Mm(totals_y as f32), font);
+        layer.use_text(value, size, Mm(totals_value_x as f32), Mm(totals_y as f32), font);
         totals_y -= 6.0;
     }
 
