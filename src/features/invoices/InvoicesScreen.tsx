@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { searchCustomers } from '../customers/services/customerRepository';
-import { Customer, InvoiceDetail, InvoiceDraftPayload, InvoiceListFilters, Payment } from '../../lib/types/entities';
-import { addPayment, findInvoices, loadInvoiceDetail, openPdf, prepareEmail, regeneratePdf, saveDraft } from './services/invoiceRepository';
+import { Customer, InvoiceDetail, InvoiceDraftPayload, InvoiceListFilters, Payment, SavedBillingItem } from '../../lib/types/entities';
+import { addPayment, fetchSavedBillingItems, findInvoices, loadInvoiceDetail, openPdf, regeneratePdf, saveDraft } from './services/invoiceRepository';
 import { InvoiceListPanel } from './components/InvoiceListPanel';
 import { InvoiceEditorPanel } from './components/InvoiceEditorPanel';
 
@@ -20,6 +20,7 @@ export function InvoicesScreen(): JSX.Element {
   const [activeInvoice, setActiveInvoice] = useState<InvoiceDetail | null>(null);
   const [mode, setMode] = useState<'list' | 'new' | 'edit'>('list');
   const [message, setMessage] = useState('');
+  const [savedBillingItems, setSavedBillingItems] = useState<SavedBillingItem[]>([]);
 
   const refreshInvoices = async (currentFilters: InvoiceListFilters): Promise<void> => {
     const result = await findInvoices(currentFilters);
@@ -37,6 +38,7 @@ export function InvoicesScreen(): JSX.Element {
 
   useEffect(() => {
     refreshCustomers();
+    fetchSavedBillingItems().then(setSavedBillingItems);
   }, []);
 
   const openInvoice = async (invoiceId: number): Promise<void> => {
@@ -82,16 +84,6 @@ export function InvoicesScreen(): JSX.Element {
     }
   };
 
-  const handlePrepareEmail = async (invoiceId: number): Promise<void> => {
-    const detail = await loadInvoiceDetail(invoiceId);
-    if (!detail.invoice.pdfPath) {
-      await handleGeneratePdf(invoiceId);
-    }
-
-    const result = await prepareEmail(invoiceId);
-    setMessage(`Email prepared for ${result.recipient}. ${result.note}`);
-  };
-
   if (mode === 'list') {
     return (
       <>
@@ -106,7 +98,6 @@ export function InvoicesScreen(): JSX.Element {
             setMode('new');
           }}
           onGeneratePdf={handleGeneratePdf}
-          onPrepareEmail={handlePrepareEmail}
         />
       </>
     );
@@ -126,7 +117,7 @@ export function InvoicesScreen(): JSX.Element {
         onRecordPayment={handlePayment}
         onGeneratePdf={handleGeneratePdf}
         onOpenPdf={handleOpenPdf}
-        onPrepareEmail={handlePrepareEmail}
+        savedBillingItems={savedBillingItems}
       />
     </>
   );

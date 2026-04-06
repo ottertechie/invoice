@@ -3,6 +3,7 @@ import {
   BackupLogRecord,
   BackupRunSummary,
   BackupStatusView,
+  CsvExportResult,
   Customer,
   DocumentSettings,
   InvoiceDetail,
@@ -12,9 +13,8 @@ import {
   Payment,
   PdfGenerationResult,
   ReportBundle,
-  EmailSettings,
-  PrepareEmailResult,
-  CsvExportResult
+  SavedBillingItem,
+  TaxCategory
 } from '../types/entities';
 
 export async function runMigrations(): Promise<void> {
@@ -38,6 +38,45 @@ export async function createCustomer(input: {
   email?: string;
 }): Promise<Customer> {
   return invoke<Customer>('create_customer', { input });
+}
+
+export async function updateCustomer(input: {
+  id: number;
+  businessName: string;
+  contactName?: string;
+  billingAddress1: string;
+  billingAddress2?: string;
+  city: string;
+  state: string;
+  zip: string;
+  email?: string;
+}): Promise<Customer> {
+  return invoke<Customer>('update_customer', { input });
+}
+
+export async function listSavedBillingItems(): Promise<SavedBillingItem[]> {
+  return invoke<SavedBillingItem[]>('list_saved_billing_items');
+}
+
+export async function createSavedBillingItem(input: {
+  itemName: string;
+  defaultPriceCents: number;
+  taxCategory: TaxCategory;
+}): Promise<SavedBillingItem> {
+  return invoke<SavedBillingItem>('create_saved_billing_item', { input });
+}
+
+export async function updateSavedBillingItem(input: {
+  id: number;
+  itemName: string;
+  defaultPriceCents: number;
+  taxCategory: TaxCategory;
+}): Promise<SavedBillingItem> {
+  return invoke<SavedBillingItem>('update_saved_billing_item', { input });
+}
+
+export async function deleteSavedBillingItem(itemId: number): Promise<boolean> {
+  return invoke<boolean>('delete_saved_billing_item', { itemId });
 }
 
 export async function listInvoices(filters: InvoiceListFilters): Promise<InvoiceListItem[]> {
@@ -74,14 +113,9 @@ export async function updateDocumentSettings(input: {
   businessCity: string;
   businessState: string;
   businessZip: string;
-  logoAssetPath: string | null;
   invoiceFooterNotes: string;
 }): Promise<DocumentSettings> {
   return invoke<DocumentSettings>('update_document_settings', { input });
-}
-
-export async function importLogoAsset(input: { filename: string; bytes: number[] }): Promise<string> {
-  return invoke<string>('import_logo_asset', { input });
 }
 
 export async function generateInvoicePdf(invoiceId: number): Promise<PdfGenerationResult> {
@@ -124,19 +158,6 @@ export async function listBackupLogs(): Promise<BackupLogRecord[]> {
 
 export async function getReportBundle(input: { year: number; month: number; asOfDate: string }): Promise<ReportBundle> {
   return invoke<ReportBundle>('get_report_bundle', { input });
-}
-
-
-export async function getEmailSettings(): Promise<EmailSettings> {
-  return invoke<EmailSettings>('get_email_settings');
-}
-
-export async function saveEmailSettings(input: { subjectTemplate: string; bodyTemplate: string }): Promise<EmailSettings> {
-  return invoke<EmailSettings>('save_email_settings', { input });
-}
-
-export async function prepareInvoiceEmail(invoiceId: number): Promise<PrepareEmailResult> {
-  return invoke<PrepareEmailResult>('prepare_invoice_email', { invoiceId });
 }
 
 export async function exportReportCsv(input: {

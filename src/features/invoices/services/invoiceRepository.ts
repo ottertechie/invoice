@@ -2,12 +2,20 @@ import {
   generateInvoicePdf,
   getInvoiceDetail,
   listInvoices,
+  listSavedBillingItems,
   openInvoicePdf,
-  prepareInvoiceEmail,
   recordPayment,
   saveInvoiceDraft
 } from '../../../lib/db/tauriDb';
-import { InvoiceDetail, InvoiceDraftPayload, InvoiceListFilters, InvoiceListItem, Payment, PdfGenerationResult } from '../../../lib/types/entities';
+import {
+  InvoiceDetail,
+  InvoiceDraftPayload,
+  InvoiceListFilters,
+  InvoiceListItem,
+  Payment,
+  PdfGenerationResult,
+  SavedBillingItem
+} from '../../../lib/types/entities';
 
 export async function findInvoices(filters: InvoiceListFilters): Promise<InvoiceListItem[]> {
   return listInvoices(filters);
@@ -40,7 +48,6 @@ export async function openPdf(invoiceId: number): Promise<boolean> {
   return openInvoicePdf(invoiceId);
 }
 
-
-export async function prepareEmail(invoiceId: number) {
-  return prepareInvoiceEmail(invoiceId);
+export async function fetchSavedBillingItems(): Promise<SavedBillingItem[]> {
+  return listSavedBillingItems();
 }

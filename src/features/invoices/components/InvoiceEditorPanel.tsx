@@ -2,15 +2,21 @@ import { useMemo, useState } from 'react';
 import { centsToDollarsInput, parseDollarsToCents } from '../../../lib/formatting/currencyInput';
 import { formatCents } from '../../../lib/formatting/money';
 import { snapshotFromCustomer } from '../../../lib/domain/customerSnapshotService';
-import { buildInvoiceTotals } from '../../../lib/services/invoiceTotalsService';
+import {
+  buildInvoiceTotals,
+  computeDiscountedLineSubtotalCents,
+  computeLineTaxCents
+} from '../../../lib/services/invoiceTotalsService';
 import { validateInvoiceDraft, validatePayment } from '../../../lib/validation/invoiceValidation';
-import { Customer, InvoiceDetail, InvoiceDraftPayload, Payment, TaxTreatment } from '../../../lib/types/entities';
+import { Customer, DiscountType, InvoiceDetail, InvoiceDraftPayload, Payment, SavedBillingItem, TaxCategory } from '../../../lib/types/entities';
 
 interface EditableLine {
   description: string;
   quantity: string;
   unitPriceInput: string;
-  isTaxable: boolean;
+  discountType: DiscountType;
+  discountValueInput: string;
+  taxCategory: TaxCategory;
 }
 
 interface EditableSnapshot {
@@ -24,9 +30,21 @@ interface EditableSnapshot {
   billingEmailSnapshot: string;
 }
 
+const SNAPSHOT_LABELS: Record<keyof EditableSnapshot, string> = {
+  billingNameSnapshot: 'Billing name',
+  billingContactSnapshot: 'Billing contact',
+  billingAddress1Snapshot: 'Address line 1',
+  billingAddress2Snapshot: 'Address line 2',
+  billingCitySnapshot: 'City',
+  billingStateSnapshot: 'State',
+  billingZipSnapshot: 'ZIP',
+  billingEmailSnapshot: 'Billing email'
+};
+
 interface Props {
   customers: Customer[];
   invoiceDetail: InvoiceDetail | null;
+  savedBillingItems: SavedBillingItem[];
   onBack: () => void;
   onSave: (payload: InvoiceDraftPayload) => Promise<void>;
   onRecordPayment: (input: {
@@ -39,7 +57,6 @@ interface Props {
   }) => Promise<void>;
   onGeneratePdf: (invoiceId: number) => Promise<void>;
   onOpenPdf: (invoiceId: number) => Promise<void>;
-  onPrepareEmail: (invoiceId: number) => Promise<void>;
 }
 
 function defaultDueDate(invoiceDate: string): string {
@@ -48,7 +65,7 @@ function defaultDueDate(invoiceDate: string): string {
   return date.toISOString().slice(0, 10);
 }
 
-export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, onRecordPayment, onGeneratePdf, onOpenPdf, onPrepareEmail }: Props): JSX.Element {
+export function InvoiceEditorPanel({ customers, invoiceDetail, savedBillingItems, onBack, onSave, onRecordPayment, onGeneratePdf, onOpenPdf }: Props): JSX.Element {
   const isNew = invoiceDetail === null;
   const invoice = invoiceDetail?.invoice;
 
@@ -57,7 +74,6 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, o
   const [softwareType, setSoftwareType] = useState<'IMS' | 'SKS'>(invoice?.softwareType ?? 'IMS');
   const [invoiceDate, setInvoiceDate] = useState(invoice?.invoiceDate ?? new Date().toISOString().slice(0, 10));
   const [dueDate, setDueDate] = useState(invoice?.dueDate ?? defaultDueDate(new Date().toISOString().slice(0, 10)));
-  const [taxTreatment, setTaxTreatment] = useState<TaxTreatment>(invoice?.taxTreatment ?? 'NON_TAXABLE');
   const [notes, setNotes] = useState(invoice?.notes ?? '');
   const [snapshot, setSnapshot] = useState<EditableSnapshot>({
     billingNameSnapshot: invoice?.billingNameSnapshot ?? '',
@@ -75,8 +91,10 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, o
       description: line.description,
       quantity: line.quantity,
       unitPriceInput: centsToDollarsInput(line.unitPriceCents),
-      isTaxable: line.isTaxable
-    })) ?? [{ description: '', quantity: '1', unitPriceInput: '0.00', isTaxable: true }]
+      discountType: line.discountType,
+      discountValueInput: line.discountType === 'PERCENT' ? (line.discountValue / 100).toFixed(2) : centsToDollarsInput(line.discountValue),
+      taxCategory: line.taxCategory
+    })) ?? [{ description: '', quantity: '1', unitPriceInput: '0.00', discountType: 'NONE', discountValueInput: '0.00', taxCategory: 'NON_TAXABLE' }]
   );
 
   const [paymentDate, setPaymentDate] = useState(new Date().toISOString().slice(0, 10));
@@ -92,19 +110,25 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, o
     [customers, customerSearch]
   );
 
+  const parsedLines = lineItems.map((line) => {
+    const discountValue = line.discountType === 'PERCENT' ? Math.round(Number(line.discountValueInput || 0) * 100) : parseDollarsToCents(line.discountValueInput);
+    return {
+      description: line.description,
+      quantity: line.quantity,
+      unitPriceCents: parseDollarsToCents(line.unitPriceInput),
+      discountType: line.discountType,
+      discountValue: Math.max(0, discountValue),
+      taxCategory: line.taxCategory
+    };
+  });
+
   const totals = useMemo(
     () =>
       buildInvoiceTotals({
-        taxTreatment,
-        lineItems: lineItems.map((line) => ({
-          description: line.description,
-          quantity: line.quantity,
-          unitPriceCents: parseDollarsToCents(line.unitPriceInput),
-          isTaxable: line.isTaxable
-        })),
+        lineItems: parsedLines,
         paymentCents: invoiceDetail?.payments.map((payment) => payment.amountCents) ?? []
       }),
-    [lineItems, taxTreatment, invoiceDetail]
+    [lineItems, invoiceDetail]
   );
 
   const selectedCustomer = customers.find((customer) => customer.id === selectedCustomerId) ?? null;
@@ -113,7 +137,6 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, o
     setSelectedCustomerId(customerId);
     const customer = customers.find((entry) => entry.id === customerId);
     if (!customer) return;
-    setTaxTreatment(customer.defaultTaxTreatment);
     setSoftwareType(customer.defaultSoftwareType ?? 'IMS');
     const nextSnapshot = snapshotFromCustomer(customer);
     setSnapshot({
@@ -129,13 +152,7 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, o
   };
 
   const submit = async (statusIntent: 'Draft' | 'Sent to Client'): Promise<void> => {
-    const validationErrors = validateInvoiceDraft({
-      customerId: selectedCustomerId,
-      softwareType,
-      invoiceDate,
-      dueDate,
-      taxTreatment
-    });
+    const validationErrors = validateInvoiceDraft({ customerId: selectedCustomerId, softwareType, invoiceDate, dueDate });
 
     if (validationErrors.length > 0 || !selectedCustomerId) {
       setErrors(validationErrors);
@@ -149,15 +166,11 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, o
       invoiceDate,
       dueDate,
       statusIntent,
-      taxTreatment,
       notes,
       ...snapshot,
-      lineItems: lineItems.map((line, index) => ({
+      lineItems: parsedLines.map((line, index) => ({
         sortOrder: index + 1,
-        description: line.description,
-        quantity: line.quantity,
-        unitPriceCents: parseDollarsToCents(line.unitPriceInput),
-        isTaxable: line.isTaxable
+        ...line
       }))
     };
 
@@ -230,14 +243,6 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, o
           Status
           <input value={invoice?.status ?? 'Draft'} readOnly />
         </label>
-        <label>
-          Tax treatment
-          <select value={taxTreatment} onChange={(e) => setTaxTreatment(e.target.value as TaxTreatment)}>
-            <option value="NON_TAXABLE">Non-taxable</option>
-            <option value="RATE_100">1.00%</option>
-            <option value="RATE_635">6.35%</option>
-          </select>
-        </label>
       </div>
 
       <h3>Customer selection</h3>
@@ -251,11 +256,11 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, o
       </div>
       {selectedCustomer && <p>Selected customer: {selectedCustomer.businessName}</p>}
 
-      <h3>Billing snapshot</h3>
+      <h3>Billing details</h3>
       <div className="header-grid">
         {Object.entries(snapshot).map(([field, value]) => (
           <label key={field}>
-            {field}
+            {SNAPSHOT_LABELS[field as keyof EditableSnapshot]}
             <input value={value} onChange={(e) => setSnapshot((prev) => ({ ...prev, [field]: e.target.value }))} />
           </label>
         ))}
@@ -265,55 +270,81 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, o
       <table className="invoice-table">
         <thead>
           <tr>
+            <th>Saved item</th>
             <th>Description</th>
             <th>Qty</th>
             <th>Unit price ($)</th>
-            <th>Taxable</th>
+            <th>Discount type</th>
+            <th>Discount value</th>
+            <th>Tax category</th>
+            <th>Line tax</th>
             <th>Line subtotal</th>
             <th></th>
           </tr>
         </thead>
         <tbody>
           {lineItems.map((line, index) => {
-            const subtotal = parseDollarsToCents(line.unitPriceInput) * Number(line.quantity || 0);
+            const parsed = parsedLines[index];
+            const subtotalCents = computeDiscountedLineSubtotalCents(parsed);
+            const lineTaxCents = computeLineTaxCents(subtotalCents, parsed.taxCategory);
             return (
               <tr key={`line-${index}`}>
                 <td>
-                  <input
-                    value={line.description}
-                    onChange={(e) =>
-                      setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, description: e.target.value } : entry)))
-                    }
-                  />
-                </td>
-                <td>
-                  <input
-                    value={line.quantity}
-                    onChange={(e) =>
-                      setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, quantity: e.target.value } : entry)))
-                    }
-                  />
-                </td>
-                <td>
-                  <input
-                    value={line.unitPriceInput}
-                    onChange={(e) =>
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      const item = savedBillingItems.find((entry) => entry.id === Number(e.target.value));
+                      if (!item) return;
                       setLineItems((prev) =>
-                        prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, unitPriceInput: e.target.value } : entry))
-                      )
-                    }
-                  />
+                        prev.map((entry, lineIndex) =>
+                          lineIndex === index
+                            ? {
+                                ...entry,
+                                description: item.itemName,
+                                unitPriceInput: centsToDollarsInput(item.defaultPriceCents),
+                                taxCategory: item.taxCategory
+                              }
+                            : entry
+                        )
+                      );
+                    }}
+                  >
+                    <option value="">Select</option>
+                    {savedBillingItems.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.itemName}
+                      </option>
+                    ))}
+                  </select>
                 </td>
                 <td>
-                  <input
-                    type="checkbox"
-                    checked={line.isTaxable}
-                    onChange={(e) =>
-                      setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, isTaxable: e.target.checked } : entry)))
-                    }
-                  />
+                  <input value={line.description} onChange={(e) => setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, description: e.target.value } : entry)))} />
                 </td>
-                <td>{formatCents(subtotal)}</td>
+                <td>
+                  <input value={line.quantity} onChange={(e) => setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, quantity: e.target.value } : entry)))} />
+                </td>
+                <td>
+                  <input value={line.unitPriceInput} onChange={(e) => setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, unitPriceInput: e.target.value } : entry)))} />
+                </td>
+                <td>
+                  <select value={line.discountType} onChange={(e) => setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, discountType: e.target.value as DiscountType } : entry)))}>
+                    <option value="NONE">None</option>
+                    <option value="PERCENT">Percent</option>
+                    <option value="FIXED">Fixed amount</option>
+                  </select>
+                </td>
+                <td>
+                  <input value={line.discountValueInput} onChange={(e) => setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, discountValueInput: e.target.value } : entry)))} placeholder={line.discountType === 'PERCENT' ? 'e.g. 10.5' : '0.00'} />
+                </td>
+                <td>
+                  <select value={line.taxCategory} onChange={(e) => setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, taxCategory: e.target.value as TaxCategory } : entry)))}>
+                    <option value="NON_TAXABLE">Non-taxable</option>
+                    <option value="RATE_100">1.0%</option>
+                    <option value="RATE_635">6.35%</option>
+                  </select>
+                </td>
+                <td>{formatCents(lineTaxCents)}</td>
+                <td>{formatCents(subtotalCents)}</td>
                 <td>
                   <button onClick={() => setLineItems((prev) => prev.filter((_, lineIndex) => lineIndex !== index))}>Remove</button>
                 </td>
@@ -322,15 +353,12 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, o
           })}
         </tbody>
       </table>
-      <button onClick={() => setLineItems((prev) => [...prev, { description: '', quantity: '1', unitPriceInput: '0.00', isTaxable: true }])}>
-        Add line item
-      </button>
+      <button onClick={() => setLineItems((prev) => [...prev, { description: '', quantity: '1', unitPriceInput: '0.00', discountType: 'NONE', discountValueInput: '0.00', taxCategory: 'NON_TAXABLE' }])}>Add line item</button>
 
       <h3>Totals</h3>
       <div className="totals-grid">
         <p>Subtotal: {formatCents(totals.subtotalCents)}</p>
         <p>Taxable subtotal: {formatCents(totals.taxableSubtotalCents)}</p>
-        <p>Tax rate: {(totals.taxRateBasisPoints / 100).toFixed(2)}%</p>
         <p>Tax: {formatCents(totals.taxCents)}</p>
         <p>Total: {formatCents(totals.totalCents)}</p>
         <p>Payments: {formatCents(totals.paymentsTotalCents)}</p>
@@ -359,9 +387,8 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, onBack, onSave, o
         </button>
         {!isNew && (
           <>
-            <button onClick={() => onGeneratePdf(invoice!.id)}>Generate / Regenerate PDF</button>
+            <button onClick={() => onGeneratePdf(invoice!.id)}>Save PDF to Desktop</button>
             <button onClick={() => onOpenPdf(invoice!.id)}>Open PDF</button>
-            <button onClick={() => onPrepareEmail(invoice!.id)}>Prepare Email</button>
           </>
         )}
       </div>
