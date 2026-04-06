@@ -16,6 +16,7 @@ interface EditableLine {
   unitPriceInput: string;
   discountType: DiscountType;
   discountValueInput: string;
+  discountNote: string;
   taxCategory: TaxCategory;
 }
 
@@ -56,7 +57,7 @@ interface Props {
     notes: string;
   }) => Promise<void>;
   onGeneratePdf: (invoiceId: number) => Promise<void>;
-  onOpenPdf: (invoiceId: number) => Promise<void>;
+  onMarkVoid: (invoiceId: number) => Promise<void>;
 }
 
 function defaultDueDate(invoiceDate: string): string {
@@ -65,7 +66,7 @@ function defaultDueDate(invoiceDate: string): string {
   return date.toISOString().slice(0, 10);
 }
 
-export function InvoiceEditorPanel({ customers, invoiceDetail, savedBillingItems, onBack, onSave, onRecordPayment, onGeneratePdf, onOpenPdf }: Props): JSX.Element {
+export function InvoiceEditorPanel({ customers, invoiceDetail, savedBillingItems, onBack, onSave, onRecordPayment, onGeneratePdf, onMarkVoid }: Props): JSX.Element {
   const isNew = invoiceDetail === null;
   const invoice = invoiceDetail?.invoice;
 
@@ -93,8 +94,9 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, savedBillingItems
       unitPriceInput: centsToDollarsInput(line.unitPriceCents),
       discountType: line.discountType,
       discountValueInput: line.discountType === 'PERCENT' ? (line.discountValue / 100).toFixed(2) : centsToDollarsInput(line.discountValue),
+      discountNote: line.discountNote ?? '',
       taxCategory: line.taxCategory
-    })) ?? [{ description: '', quantity: '1', unitPriceInput: '0.00', discountType: 'NONE', discountValueInput: '0.00', taxCategory: 'NON_TAXABLE' }]
+    })) ?? [{ description: '', quantity: '1', unitPriceInput: '0.00', discountType: 'NONE', discountValueInput: '0.00', discountNote: '', taxCategory: 'NON_TAXABLE' }]
   );
 
   const [paymentDate, setPaymentDate] = useState(new Date().toISOString().slice(0, 10));
@@ -118,6 +120,7 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, savedBillingItems
       unitPriceCents: parseDollarsToCents(line.unitPriceInput),
       discountType: line.discountType,
       discountValue: Math.max(0, discountValue),
+      discountNote: line.discountNote.trim(),
       taxCategory: line.taxCategory
     };
   });
@@ -218,6 +221,7 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, savedBillingItems
         <h2>{isNew ? 'New Invoice' : `Invoice ${invoice?.invoiceNumber}`}</h2>
         <button onClick={onBack}>Back to list</button>
       </div>
+      {!isNew && invoice?.status === 'Void' && <p className="void-banner">This invoice is marked Void (Invalid) and excluded from reports.</p>}
 
       <div className="header-grid">
         <label>
@@ -276,6 +280,7 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, savedBillingItems
             <th>Unit price ($)</th>
             <th>Discount type</th>
             <th>Discount value</th>
+            <th>Discount note (PDF)</th>
             <th>Tax category</th>
             <th>Line tax</th>
             <th>Line subtotal</th>
@@ -337,6 +342,13 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, savedBillingItems
                   <input value={line.discountValueInput} onChange={(e) => setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, discountValueInput: e.target.value } : entry)))} placeholder={line.discountType === 'PERCENT' ? 'e.g. 10.5' : '0.00'} />
                 </td>
                 <td>
+                  <input
+                    value={line.discountNote}
+                    onChange={(e) => setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, discountNote: e.target.value } : entry)))}
+                    placeholder="Optional customer-facing note"
+                  />
+                </td>
+                <td>
                   <select value={line.taxCategory} onChange={(e) => setLineItems((prev) => prev.map((entry, lineIndex) => (lineIndex === index ? { ...entry, taxCategory: e.target.value as TaxCategory } : entry)))}>
                     <option value="NON_TAXABLE">Non-taxable</option>
                     <option value="RATE_100">1.0%</option>
@@ -353,7 +365,7 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, savedBillingItems
           })}
         </tbody>
       </table>
-      <button onClick={() => setLineItems((prev) => [...prev, { description: '', quantity: '1', unitPriceInput: '0.00', discountType: 'NONE', discountValueInput: '0.00', taxCategory: 'NON_TAXABLE' }])}>Add line item</button>
+      <button onClick={() => setLineItems((prev) => [...prev, { description: '', quantity: '1', unitPriceInput: '0.00', discountType: 'NONE', discountValueInput: '0.00', discountNote: '', taxCategory: 'NON_TAXABLE' }])}>Add line item</button>
 
       <h3>Totals</h3>
       <div className="totals-grid">
@@ -388,13 +400,24 @@ export function InvoiceEditorPanel({ customers, invoiceDetail, savedBillingItems
         {!isNew && (
           <>
             <button onClick={() => onGeneratePdf(invoice!.id)}>Save PDF to Desktop</button>
-            <button onClick={() => onOpenPdf(invoice!.id)}>Open PDF</button>
+            {invoice?.status !== 'Void' && (
+              <button
+                onClick={() => {
+                  const confirmed = window.confirm('Mark this invoice as Void? It will stay in records but be excluded from reporting totals.');
+                  if (confirmed) {
+                    onMarkVoid(invoice!.id);
+                  }
+                }}
+              >
+                Mark Void
+              </button>
+            )}
           </>
         )}
       </div>
       {!isNew && <p>Last PDF generated: {invoice?.pdfGeneratedAt ?? 'Not generated yet'}</p>}
 
-      {!isNew && (
+      {!isNew && invoice?.status !== 'Void' && (
         <>
           <h3>Record payment</h3>
           <div className="header-grid">

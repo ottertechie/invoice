@@ -40,6 +40,7 @@ export interface InvoiceLineItem {
   unitPriceCents: number;
   discountType: DiscountType;
   discountValue: number;
+  discountNote: string | null;
   taxCategory: TaxCategory;
   lineSubtotalCents: number;
   lineTaxCents: number;
@@ -132,6 +133,7 @@ export interface InvoiceDraftPayload {
     unitPriceCents: number;
     discountType: DiscountType;
     discountValue: number;
+    discountNote: string;
     taxCategory: TaxCategory;
   }>;
 }

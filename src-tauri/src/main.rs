@@ -186,6 +186,7 @@ struct InvoiceLineItem {
     unit_price_cents: i64,
     discount_type: String,
     discount_value: i64,
+    discount_note: Option<String>,
     tax_category: String,
     line_subtotal_cents: i64,
     line_tax_cents: i64,
@@ -222,6 +223,7 @@ struct DraftLineItemInput {
     unit_price_cents: i64,
     discount_type: String,
     discount_value: i64,
+    discount_note: String,
     tax_category: String,
 }
 
@@ -315,6 +317,15 @@ fn tax_basis_points(category: &str) -> i64 {
         "RATE_100" => 100,
         "RATE_635" => 635,
         _ => 0,
+    }
+}
+
+fn default_discount_note(discount_type: &str, discount_value: i64) -> Option<String> {
+    let value = discount_value.max(0);
+    match discount_type {
+        "PERCENT" if value > 0 => Some(format!("Discount ({:.2}%)", value as f64 / 100.0)),
+        "FIXED" if value > 0 => Some(format!("Discount (${:.2})", value as f64 / 100.0)),
+        _ => None,
     }
 }
 
@@ -425,7 +436,7 @@ fn load_invoice_detail(
         invoice_from_row,
     )?;
 
-    let mut line_statement = connection.prepare("SELECT id, invoice_id, sort_order, description, quantity, unit_price_cents, discount_type, discount_value, tax_category, line_subtotal_cents, line_tax_cents FROM invoice_line_items WHERE invoice_id = ?1 ORDER BY sort_order")?;
+    let mut line_statement = connection.prepare("SELECT id, invoice_id, sort_order, description, quantity, unit_price_cents, discount_type, discount_value, discount_note, tax_category, line_subtotal_cents, line_tax_cents FROM invoice_line_items WHERE invoice_id = ?1 ORDER BY sort_order")?;
     let line_items = line_statement
         .query_map([invoice_id], |row| {
             Ok(InvoiceLineItem {
@@ -437,9 +448,10 @@ fn load_invoice_detail(
                 unit_price_cents: row.get(5)?,
                 discount_type: row.get(6)?,
                 discount_value: row.get(7)?,
-                tax_category: row.get(8)?,
-                line_subtotal_cents: row.get(9)?,
-                line_tax_cents: row.get(10)?,
+                discount_note: row.get(8)?,
+                tax_category: row.get(9)?,
+                line_subtotal_cents: row.get(10)?,
+                line_tax_cents: row.get(11)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -495,6 +507,11 @@ fn run_migrations(app: tauri::AppHandle) -> Result<(), AppError> {
         &connection,
         "0005_line_tax_discount_saved_items.sql",
         include_str!("../../src/lib/db/migrations/0005_line_tax_discount_saved_items.sql"),
+    )?;
+    apply_migration_if_needed(
+        &connection,
+        "0006_invoice_void_and_discount_note.sql",
+        include_str!("../../src/lib/db/migrations/0006_invoice_void_and_discount_note.sql"),
     )?;
     Ok(())
 }
@@ -751,8 +768,8 @@ fn list_invoices(
          AND (:overdue_only = 0 OR (i.due_date < :today AND i.balance_due_cents > 0 AND i.status NOT IN ('Void', 'Draft')))
          AND (
             :payment_state = 'ALL' OR
-            (:payment_state = 'PAID' AND i.balance_due_cents = 0) OR
-            (:payment_state = 'UNPAID' AND i.balance_due_cents > 0)
+            (:payment_state = 'PAID' AND i.balance_due_cents = 0 AND i.status <> 'Void') OR
+            (:payment_state = 'UNPAID' AND i.balance_due_cents > 0 AND i.status <> 'Void')
          )
          ORDER BY i.invoice_date DESC, i.id DESC LIMIT 500",
     )?;
@@ -998,9 +1015,9 @@ fn save_invoice_draft(
             / 10000.0)
             .round() as i64;
         transaction.execute(
-            "INSERT INTO invoice_line_items(invoice_id, sort_order, description, quantity, unit_price_cents, discount_type, discount_value, tax_category, line_subtotal_cents, line_tax_cents, is_taxable, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'), datetime('now'))",
-            params![invoice_id, line.sort_order, line.description, line.quantity, line.unit_price_cents, line.discount_type, line.discount_value.max(0), line.tax_category, line_subtotal, line_tax_cents, if line.tax_category == "NON_TAXABLE" { 0 } else { 1 }],
+            "INSERT INTO invoice_line_items(invoice_id, sort_order, description, quantity, unit_price_cents, discount_type, discount_value, discount_note, tax_category, line_subtotal_cents, line_tax_cents, is_taxable, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULLIF(?8, ''), ?9, ?10, ?11, ?12, datetime('now'), datetime('now'))",
+            params![invoice_id, line.sort_order, line.description, line.quantity, line.unit_price_cents, line.discount_type, line.discount_value.max(0), line.discount_note, line.tax_category, line_subtotal, line_tax_cents, if line.tax_category == "NON_TAXABLE" { 0 } else { 1 }],
         )?;
     }
 
@@ -1038,6 +1055,12 @@ fn record_payment(app: tauri::AppHandle, input: PaymentInput) -> Result<InvoiceD
             ))
         },
     )?;
+
+    if invoice.1 == "Void" {
+        return Err(AppError::Validation(
+            "Cannot record payment on a void invoice".to_string(),
+        ));
+    }
 
     let existing_payments = transaction
         .query_row(
@@ -1091,6 +1114,38 @@ fn record_payment(app: tauri::AppHandle, input: PaymentInput) -> Result<InvoiceD
 
     let connection = Connection::open(db_path(&app)?)?;
     load_invoice_detail(&connection, input.invoice_id)
+}
+
+#[tauri::command]
+fn mark_invoice_void(app: tauri::AppHandle, invoice_id: i64) -> Result<InvoiceDetail, AppError> {
+    let mut connection = Connection::open(db_path(&app)?)?;
+    let transaction = connection.transaction()?;
+
+    let existing_status = transaction.query_row(
+        "SELECT status FROM invoices WHERE id = ?1",
+        [invoice_id],
+        |row| row.get::<_, String>(0),
+    )?;
+
+    if existing_status != "Void" {
+        transaction.execute(
+            "UPDATE invoices
+             SET status = 'Void',
+                 voided_at = COALESCE(voided_at, datetime('now')),
+                 updated_at = datetime('now')
+             WHERE id = ?1",
+            [invoice_id],
+        )?;
+
+        transaction.execute(
+            "INSERT INTO invoice_events(invoice_id, event_type, event_timestamp, event_note) VALUES(?1, 'voided', datetime('now'), 'Invoice marked void')",
+            [invoice_id],
+        )?;
+    }
+
+    transaction.commit()?;
+    let connection = Connection::open(db_path(&app)?)?;
+    load_invoice_detail(&connection, invoice_id)
 }
 
 #[derive(Serialize)]
@@ -1261,17 +1316,21 @@ fn generate_invoice_pdf(
 
     let tax_label = "Line-level tax".to_string();
 
+    let fixed_logo_path = "/home/pj/Desktop/InvoiceManager/src-tauri/assets/logo/logo.png";
+    let logo_path = if PathBuf::from(fixed_logo_path).exists() {
+        Some(fixed_logo_path.to_string())
+    } else {
+        None
+    };
+
     let template_data = InvoicePdfTemplateData {
         business_name: settings.business_name,
         business_address_lines,
-        logo_path: Some(
-            "/home/pj/Desktop/InvoiceManager/src-tauri/assets/logo/logo.png".to_string(),
-        ),
+        logo_path,
         invoice_number: detail.invoice.invoice_number.clone(),
         invoice_date: detail.invoice.invoice_date.clone(),
         due_date: detail.invoice.due_date.clone(),
         software_type: detail.invoice.software_type.clone(),
-        status: detail.invoice.status.clone(),
         bill_to_lines,
         line_items: detail
             .line_items
@@ -1281,6 +1340,10 @@ fn generate_invoice_pdf(
                 quantity: line.quantity.clone(),
                 unit_price_cents: line.unit_price_cents,
                 line_subtotal_cents: line.line_subtotal_cents,
+                discount_note: line
+                    .discount_note
+                    .clone()
+                    .or_else(|| default_discount_note(&line.discount_type, line.discount_value)),
             })
             .collect(),
         subtotal_cents: detail.invoice.subtotal_cents,
@@ -1754,9 +1817,9 @@ fn build_report_bundle(
 
     let billing = connection.query_row(
         "SELECT
-            COUNT(*) AS invoice_count,
-            COALESCE(SUM(total_cents),0) AS total_billed_cents,
-            COALESCE(SUM(payments_total_cents),0) AS total_paid_cents,
+            COALESCE(SUM(CASE WHEN status <> 'Void' THEN 1 ELSE 0 END),0) AS invoice_count,
+            COALESCE(SUM(CASE WHEN status <> 'Void' THEN total_cents ELSE 0 END),0) AS total_billed_cents,
+            COALESCE(SUM(CASE WHEN status <> 'Void' THEN payments_total_cents ELSE 0 END),0) AS total_paid_cents,
             COALESCE(SUM(CASE WHEN balance_due_cents > 0 AND status <> 'Void' THEN balance_due_cents ELSE 0 END),0) AS total_unpaid_cents,
             COALESCE(SUM(CASE WHEN due_date < ?3 AND balance_due_cents > 0 AND status NOT IN ('Void','Draft') THEN balance_due_cents ELSE 0 END),0) AS overdue_cents,
             COALESCE(SUM(CASE WHEN status = 'Void' THEN total_cents ELSE 0 END),0) AS void_total_cents
@@ -1777,16 +1840,30 @@ fn build_report_bundle(
 
     let tax = connection.query_row(
         "SELECT
-            COALESCE(SUM(CASE WHEN li.tax_category = 'RATE_100' THEN li.line_subtotal_cents ELSE 0 END),0),
-            COALESCE(SUM(CASE WHEN li.tax_category = 'RATE_100' THEN li.line_tax_cents ELSE 0 END),0),
-            COALESCE(SUM(CASE WHEN li.tax_category = 'RATE_635' THEN li.line_subtotal_cents ELSE 0 END),0),
-            COALESCE(SUM(CASE WHEN li.tax_category = 'RATE_635' THEN li.line_tax_cents ELSE 0 END),0),
-            COALESCE(SUM(CASE WHEN li.tax_category = 'NON_TAXABLE' THEN li.line_subtotal_cents ELSE 0 END),0),
-            COALESCE(SUM(DISTINCT i.total_cents),0),
-            COALESCE(SUM(DISTINCT i.payments_total_cents),0)
-         FROM invoices i
-         LEFT JOIN invoice_line_items li ON li.invoice_id = i.id
-         WHERE i.invoice_date >= ?1 AND i.invoice_date < ?2",
+            COALESCE((SELECT SUM(CASE WHEN li.tax_category = 'RATE_100' THEN li.line_subtotal_cents ELSE 0 END)
+              FROM invoice_line_items li
+              JOIN invoices i ON i.id = li.invoice_id
+              WHERE i.invoice_date >= ?1 AND i.invoice_date < ?2 AND i.status <> 'Void'),0),
+            COALESCE((SELECT SUM(CASE WHEN li.tax_category = 'RATE_100' THEN li.line_tax_cents ELSE 0 END)
+              FROM invoice_line_items li
+              JOIN invoices i ON i.id = li.invoice_id
+              WHERE i.invoice_date >= ?1 AND i.invoice_date < ?2 AND i.status <> 'Void'),0),
+            COALESCE((SELECT SUM(CASE WHEN li.tax_category = 'RATE_635' THEN li.line_subtotal_cents ELSE 0 END)
+              FROM invoice_line_items li
+              JOIN invoices i ON i.id = li.invoice_id
+              WHERE i.invoice_date >= ?1 AND i.invoice_date < ?2 AND i.status <> 'Void'),0),
+            COALESCE((SELECT SUM(CASE WHEN li.tax_category = 'RATE_635' THEN li.line_tax_cents ELSE 0 END)
+              FROM invoice_line_items li
+              JOIN invoices i ON i.id = li.invoice_id
+              WHERE i.invoice_date >= ?1 AND i.invoice_date < ?2 AND i.status <> 'Void'),0),
+            COALESCE((SELECT SUM(CASE WHEN li.tax_category = 'NON_TAXABLE' THEN li.line_subtotal_cents ELSE 0 END)
+              FROM invoice_line_items li
+              JOIN invoices i ON i.id = li.invoice_id
+              WHERE i.invoice_date >= ?1 AND i.invoice_date < ?2 AND i.status <> 'Void'),0),
+            COALESCE((SELECT SUM(total_cents) FROM invoices
+              WHERE invoice_date >= ?1 AND invoice_date < ?2 AND status <> 'Void'),0),
+            COALESCE((SELECT SUM(payments_total_cents) FROM invoices
+              WHERE invoice_date >= ?1 AND invoice_date < ?2 AND status <> 'Void'),0)",
         params![start_date, next_month_start],
         |row| {
             Ok(MonthlyTaxSummary {
@@ -1847,6 +1924,7 @@ fn build_report_bundle(
             COALESCE(SUM(balance_due_cents),0) AS outstanding_cents
          FROM invoices
          WHERE invoice_date >= ?1 AND invoice_date < ?2
+           AND status <> 'Void'
          GROUP BY billing_name_snapshot
          ORDER BY billing_name_snapshot ASC",
     )?;
@@ -1871,6 +1949,7 @@ fn build_report_bundle(
             COALESCE(SUM(balance_due_cents),0) AS outstanding_cents
          FROM invoices
          WHERE invoice_date >= ?1 AND invoice_date < ?2
+           AND status <> 'Void'
          GROUP BY software_type
          ORDER BY software_type ASC",
     )?;
@@ -2071,6 +2150,7 @@ fn main() {
             get_invoice_detail,
             save_invoice_draft,
             record_payment,
+            mark_invoice_void,
             get_document_settings,
             update_document_settings,
             generate_invoice_pdf,

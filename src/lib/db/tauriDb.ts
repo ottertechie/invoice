@@ -126,6 +126,10 @@ export async function openInvoicePdf(invoiceId: number): Promise<boolean> {
   return invoke<boolean>('open_invoice_pdf', { invoiceId });
 }
 
+export async function markInvoiceVoid(invoiceId: number): Promise<InvoiceDetail> {
+  return invoke<InvoiceDetail>('mark_invoice_void', { invoiceId });
+}
+
 export async function getBackupStatus(): Promise<BackupStatusView> {
   return invoke<BackupStatusView>('get_backup_status');
 }

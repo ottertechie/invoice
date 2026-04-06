@@ -3,7 +3,7 @@ import {
   getInvoiceDetail,
   listInvoices,
   listSavedBillingItems,
-  openInvoicePdf,
+  markInvoiceVoid,
   recordPayment,
   saveInvoiceDraft
 } from '../../../lib/db/tauriDb';
@@ -44,8 +44,8 @@ export async function regeneratePdf(invoiceId: number): Promise<PdfGenerationRes
   return generateInvoicePdf(invoiceId);
 }
 
-export async function openPdf(invoiceId: number): Promise<boolean> {
-  return openInvoicePdf(invoiceId);
+export async function markVoid(invoiceId: number): Promise<InvoiceDetail> {
+  return markInvoiceVoid(invoiceId);
 }
 
 export async function fetchSavedBillingItems(): Promise<SavedBillingItem[]> {
