@@ -1,12 +1,53 @@
 use std::{fs::File, io::BufWriter, path::PathBuf};
 
 use image::io::Reader as ImageReader;
-use printpdf::{BuiltinFont, Image, ImageTransform, Mm, PdfDocument};
+use printpdf::{BuiltinFont, Image, ImageTransform, Line, Mm, PdfDocument, Point};
 
 use super::pdf_invoice_template::InvoicePdfTemplateData;
 
 fn cents_to_currency(cents: i64) -> String {
     format!("${:.2}", cents as f64 / 100.0)
+}
+
+fn wrap_text(input: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw_line in input.lines() {
+        let mut current = String::new();
+        for word in raw_line.split_whitespace() {
+            if current.is_empty() {
+                current.push_str(word);
+            } else if current.len() + 1 + word.len() <= max_chars {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                lines.push(current);
+                current = word.to_string();
+            }
+        }
+
+        if !current.is_empty() {
+            lines.push(current);
+        } else if raw_line.trim().is_empty() {
+            lines.push(String::new());
+        }
+    }
+
+    lines
+}
+
+fn draw_separator(layer: &printpdf::PdfLayerReference, y: f64) {
+    let points = vec![
+        (Point::new(Mm(14.0), Mm(y)), false),
+        (Point::new(Mm(196.0), Mm(y)), false),
+    ];
+    let line = Line {
+        points,
+        is_closed: false,
+        has_fill: false,
+        has_stroke: true,
+        is_clipping_path: false,
+    };
+    layer.add_shape(line);
 }
 
 pub fn render_invoice_pdf(
@@ -28,181 +69,225 @@ pub fn render_invoice_pdf(
         .add_builtin_font(BuiltinFont::HelveticaBold)
         .map_err(|err| format!("Unable to load PDF font: {err}"))?;
 
-    let mut y = 282.0;
+    let logo_top_y = 282.0;
+    let mut header_left_y = 282.0;
 
     if let Some(logo_path) = &data.logo_path {
         if let Ok(reader) = ImageReader::open(logo_path) {
             if let Ok(decoded) = reader.decode() {
-                let image = Image::from_dynamic_image(&decoded);
-                image.add_to_layer(
-                    layer.clone(),
-                    ImageTransform {
-                        translate_x: Some(Mm(14.0)),
-                        translate_y: Some(Mm(264.0)),
-                        rotate: None,
-                        scale_x: Some(0.18),
-                        scale_y: Some(0.18),
-                        dpi: Some(300.0),
-                    },
-                );
+                let (width, height) = (decoded.width() as f64, decoded.height() as f64);
+                if width > 0.0 && height > 0.0 {
+                    let dpi = 300.0;
+                    let base_width_mm = (width / dpi) * 25.4;
+                    let base_height_mm = (height / dpi) * 25.4;
+                    let scale = (55.0 / base_width_mm).min(22.0 / base_height_mm).max(0.01);
+                    let image = Image::from_dynamic_image(&decoded);
+                    let rendered_height = base_height_mm * scale;
+
+                    image.add_to_layer(
+                        layer.clone(),
+                        ImageTransform {
+                            translate_x: Some(Mm(14.0)),
+                            translate_y: Some(Mm(logo_top_y - rendered_height)),
+                            rotate: None,
+                            scale_x: Some(scale),
+                            scale_y: Some(scale),
+                            dpi: Some(dpi),
+                        },
+                    );
+                    header_left_y = (logo_top_y - rendered_height - 6.0).max(250.0);
+                }
             }
         }
     }
 
-    layer.use_text(&data.business_name, 16.0, Mm(14.0), Mm(y), &bold_font);
-    y -= 7.0;
+    layer.use_text(
+        &data.business_name,
+        13.0,
+        Mm(14.0),
+        Mm(header_left_y),
+        &bold_font,
+    );
+    let mut business_y = header_left_y - 6.0;
     for line in &data.business_address_lines {
-        layer.use_text(line, 10.0, Mm(14.0), Mm(y), &regular_font);
-        y -= 5.0;
+        layer.use_text(line, 9.0, Mm(14.0), Mm(business_y), &regular_font);
+        business_y -= 4.5;
     }
 
-    layer.use_text("INVOICE", 24.0, Mm(145.0), Mm(282.0), &bold_font);
+    layer.use_text("INVOICE", 24.0, Mm(146.0), Mm(282.0), &bold_font);
     layer.use_text(
         format!("Invoice #: {}", data.invoice_number),
-        10.0,
-        Mm(130.0),
+        9.5,
+        Mm(136.0),
         Mm(272.0),
         &regular_font,
     );
     layer.use_text(
         format!("Invoice Date: {}", data.invoice_date),
-        10.0,
-        Mm(130.0),
+        9.5,
+        Mm(136.0),
         Mm(266.0),
         &regular_font,
     );
     layer.use_text(
         format!("Due Date: {}", data.due_date),
-        10.0,
-        Mm(130.0),
+        9.5,
+        Mm(136.0),
         Mm(260.0),
         &regular_font,
     );
     layer.use_text(
         format!("Software Type: {}", data.software_type),
-        10.0,
-        Mm(130.0),
+        9.5,
+        Mm(136.0),
         Mm(254.0),
         &regular_font,
     );
 
-    layer.use_text("Bill To", 11.0, Mm(14.0), Mm(240.0), &bold_font);
-    let mut bill_y = 234.0;
+    draw_separator(&layer, 248.0);
+
+    layer.use_text("Bill To", 10.5, Mm(14.0), Mm(242.0), &bold_font);
+    let mut bill_y = 236.0;
     for line in &data.bill_to_lines {
-        layer.use_text(line, 10.0, Mm(14.0), Mm(bill_y), &regular_font);
-        bill_y -= 5.0;
+        layer.use_text(line, 9.0, Mm(14.0), Mm(bill_y), &regular_font);
+        bill_y -= 4.5;
     }
 
-    layer.use_text("Description", 10.0, Mm(14.0), Mm(206.0), &bold_font);
-    layer.use_text("Qty", 10.0, Mm(118.0), Mm(206.0), &bold_font);
-    layer.use_text("Unit", 10.0, Mm(138.0), Mm(206.0), &bold_font);
-    layer.use_text("Amount", 10.0, Mm(170.0), Mm(206.0), &bold_font);
+    let table_top = 205.0;
+    draw_separator(&layer, table_top + 3.0);
+    layer.use_text("Description", 10.0, Mm(14.0), Mm(table_top), &bold_font);
+    layer.use_text("Qty", 10.0, Mm(122.0), Mm(table_top), &bold_font);
+    layer.use_text("Unit Price", 10.0, Mm(142.0), Mm(table_top), &bold_font);
+    layer.use_text("Amount", 10.0, Mm(176.0), Mm(table_top), &bold_font);
+    draw_separator(&layer, table_top - 2.5);
 
-    let mut row_y = 199.0;
+    let mut row_y = table_top - 9.0;
     for line_item in &data.line_items {
-        layer.use_text(
-            &line_item.description,
-            9.0,
-            Mm(14.0),
-            Mm(row_y),
-            &regular_font,
-        );
+        let description_lines = wrap_text(&line_item.description, 54);
+        let discount_lines = line_item
+            .discount_note
+            .as_ref()
+            .map(|note| wrap_text(note, 50))
+            .unwrap_or_default();
+
+        if row_y < 120.0 {
+            break;
+        }
+
+        if let Some(first) = description_lines.first() {
+            layer.use_text(first, 9.0, Mm(14.0), Mm(row_y), &regular_font);
+        }
+
+        for (idx, line) in description_lines.iter().enumerate().skip(1) {
+            let continuation_y = row_y - (idx as f64 * 4.0);
+            layer.use_text(line, 8.5, Mm(14.0), Mm(continuation_y), &regular_font);
+        }
+
         layer.use_text(
             &line_item.quantity,
             9.0,
-            Mm(118.0),
+            Mm(122.0),
             Mm(row_y),
             &regular_font,
         );
         layer.use_text(
             cents_to_currency(line_item.unit_price_cents),
             9.0,
-            Mm(138.0),
+            Mm(142.0),
             Mm(row_y),
             &regular_font,
         );
         layer.use_text(
             cents_to_currency(line_item.line_subtotal_cents),
             9.0,
-            Mm(170.0),
+            Mm(176.0),
             Mm(row_y),
             &regular_font,
         );
-        row_y -= 6.0;
-        if row_y < 115.0 {
-            break;
+
+        let description_height = if description_lines.len() > 1 {
+            (description_lines.len() as f64 - 1.0) * 4.0
+        } else {
+            0.0
+        };
+        let mut consumed = 6.0 + description_height;
+
+        if !discount_lines.is_empty() {
+            let discount_y = row_y - consumed + 2.0;
+            for (idx, line) in discount_lines.iter().enumerate() {
+                layer.use_text(
+                    line,
+                    8.0,
+                    Mm(19.0),
+                    Mm(discount_y - (idx as f64 * 3.8)),
+                    &regular_font,
+                );
+            }
+            consumed += (discount_lines.len() as f64 * 3.8) + 1.5;
+        }
+
+        row_y -= consumed;
+    }
+
+    draw_separator(&layer, 112.0);
+
+    let notes_title_y = 104.0;
+    let notes_body_start = 98.0;
+    layer.use_text(
+        "Notes / Payment Terms",
+        10.0,
+        Mm(14.0),
+        Mm(notes_title_y),
+        &bold_font,
+    );
+    if let Some(notes) = &data.notes {
+        for (idx, line) in wrap_text(notes, 58).iter().take(8).enumerate() {
+            layer.use_text(
+                line,
+                8.5,
+                Mm(14.0),
+                Mm(notes_body_start - (idx as f64 * 4.0)),
+                &regular_font,
+            );
         }
     }
 
-    let totals_start = 95.0;
-    layer.use_text(
-        format!("Subtotal: {}", cents_to_currency(data.subtotal_cents)),
-        10.0,
-        Mm(130.0),
-        Mm(totals_start),
-        &regular_font,
-    );
-    layer.use_text(
-        format!(
-            "Taxable subtotal: {}",
-            cents_to_currency(data.taxable_subtotal_cents)
-        ),
-        10.0,
-        Mm(130.0),
-        Mm(totals_start - 6.0),
-        &regular_font,
-    );
-    layer.use_text(
-        format!(
-            "Tax ({}) : {}",
-            data.tax_label,
-            cents_to_currency(data.tax_cents)
-        ),
-        10.0,
-        Mm(130.0),
-        Mm(totals_start - 12.0),
-        &regular_font,
-    );
-    layer.use_text(
-        format!("Total: {}", cents_to_currency(data.total_cents)),
-        11.0,
-        Mm(130.0),
-        Mm(totals_start - 18.0),
-        &bold_font,
-    );
-    layer.use_text(
-        format!("Payments: {}", cents_to_currency(data.payments_total_cents)),
-        10.0,
-        Mm(130.0),
-        Mm(totals_start - 24.0),
-        &regular_font,
-    );
-    layer.use_text(
-        format!("Balance Due: {}", cents_to_currency(data.balance_due_cents)),
-        11.0,
-        Mm(130.0),
-        Mm(totals_start - 30.0),
-        &bold_font,
-    );
+    let totals_label_x = 136.0;
+    let totals_value_x = 176.0;
+    let mut totals_y = 104.0;
 
-    if let Some(notes) = &data.notes {
-        layer.use_text(
-            "Notes / Payment Terms",
-            10.0,
-            Mm(14.0),
-            Mm(90.0),
-            &bold_font,
-        );
-        layer.use_text(notes, 9.0, Mm(14.0), Mm(84.0), &regular_font);
+    let total_rows = [
+        ("Subtotal", cents_to_currency(data.subtotal_cents), false),
+        (
+            "Taxable subtotal",
+            cents_to_currency(data.taxable_subtotal_cents),
+            false,
+        ),
+        (
+            &format!("Tax ({})", data.tax_label),
+            cents_to_currency(data.tax_cents),
+            false,
+        ),
+        ("Total", cents_to_currency(data.total_cents), true),
+        (
+            "Payments",
+            cents_to_currency(data.payments_total_cents),
+            false,
+        ),
+        (
+            "Balance Due",
+            cents_to_currency(data.balance_due_cents),
+            true,
+        ),
+    ];
+
+    for (label, value, emphasize) in total_rows {
+        let font = if emphasize { &bold_font } else { &regular_font };
+        let size = if emphasize { 10.5 } else { 9.5 };
+        layer.use_text(label, size, Mm(totals_label_x), Mm(totals_y), font);
+        layer.use_text(value, size, Mm(totals_value_x), Mm(totals_y), font);
+        totals_y -= 6.0;
     }
-
-    layer.use_text(
-        format!("Status: {}", data.status),
-        9.0,
-        Mm(14.0),
-        Mm(20.0),
-        &regular_font,
-    );
 
     let mut writer = BufWriter::new(
         File::create(output_path).map_err(|err| format!("Unable to create PDF file: {err}"))?,

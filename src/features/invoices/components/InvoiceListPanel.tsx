@@ -74,12 +74,12 @@ export function InvoiceListPanel({ invoices, filters, onFiltersChange, onOpenInv
         </thead>
         <tbody>
           {invoices.map((invoice) => (
-            <tr key={invoice.id}>
+            <tr key={invoice.id} className={invoice.status === 'Void' ? 'invoice-row-void' : ''}>
               <td>{invoice.invoiceNumber}</td>
               <td>{invoice.invoiceDate}</td>
               <td>{invoice.customerName}</td>
               <td>{invoice.softwareType}</td>
-              <td>{invoice.status}</td>
+              <td>{invoice.status === 'Void' ? 'Void (Invalid)' : invoice.status}</td>
               <td>{formatCents(invoice.totalCents)}</td>
               <td>{formatCents(invoice.balanceDueCents)}</td>
               <td>{invoice.dueDate}</td>

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { searchCustomers } from '../customers/services/customerRepository';
 import { Customer, InvoiceDetail, InvoiceDraftPayload, InvoiceListFilters, Payment, SavedBillingItem } from '../../lib/types/entities';
-import { addPayment, fetchSavedBillingItems, findInvoices, loadInvoiceDetail, openPdf, regeneratePdf, saveDraft } from './services/invoiceRepository';
+import { addPayment, fetchSavedBillingItems, findInvoices, loadInvoiceDetail, markVoid, regeneratePdf, saveDraft } from './services/invoiceRepository';
 import { InvoiceListPanel } from './components/InvoiceListPanel';
 import { InvoiceEditorPanel } from './components/InvoiceEditorPanel';
 
@@ -77,11 +77,11 @@ export function InvoicesScreen(): JSX.Element {
     }
   };
 
-  const handleOpenPdf = async (invoiceId: number): Promise<void> => {
-    const opened = await openPdf(invoiceId);
-    if (!opened) {
-      setMessage('No stored PDF was found for this invoice. Generate the PDF first.');
-    }
+  const handleMarkVoid = async (invoiceId: number): Promise<void> => {
+    const detail = await markVoid(invoiceId);
+    setActiveInvoice(detail);
+    setMessage(`Invoice ${detail.invoice.invoiceNumber} marked Void.`);
+    await refreshInvoices(filters);
   };
 
   if (mode === 'list') {
@@ -116,7 +116,7 @@ export function InvoicesScreen(): JSX.Element {
         onSave={handleSave}
         onRecordPayment={handlePayment}
         onGeneratePdf={handleGeneratePdf}
-        onOpenPdf={handleOpenPdf}
+        onMarkVoid={handleMarkVoid}
         savedBillingItems={savedBillingItems}
       />
     </>

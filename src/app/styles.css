@@ -103,3 +103,15 @@ label textarea,
   border-radius: 8px;
   margin: 8px 0;
 }
+
+.invoice-row-void {
+  background: #fff8f1;
+}
+
+.void-banner {
+  border: 1px solid #f5c982;
+  background: #fff3df;
+  color: #7a4a00;
+  padding: 8px 10px;
+  border-radius: 8px;
+}
