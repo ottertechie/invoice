@@ -14,8 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
 use pdf::{
-    branding_asset_service::{import_logo, validate_logo_filename},
-    document_storage_service::{canonical_invoice_pdf_filename, ensure_invoice_pdf_dir},
+    document_storage_service::canonical_invoice_pdf_filename,
     pdf_invoice_service::render_invoice_pdf,
     pdf_invoice_template::{InvoicePdfLineItem, InvoicePdfTemplateData},
 };
@@ -74,6 +73,48 @@ struct CreateCustomerInput {
     email: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCustomerInput {
+    id: i64,
+    business_name: String,
+    contact_name: Option<String>,
+    billing_address1: String,
+    billing_address2: Option<String>,
+    city: String,
+    state: String,
+    zip: String,
+    email: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedBillingItem {
+    id: i64,
+    item_name: String,
+    default_price_cents: i64,
+    tax_category: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedBillingItemInput {
+    item_name: String,
+    default_price_cents: i64,
+    tax_category: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateSavedBillingItemInput {
+    id: i64,
+    item_name: String,
+    default_price_cents: i64,
+    tax_category: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InvoiceListItem {
@@ -110,7 +151,6 @@ struct Invoice {
     invoice_date: String,
     due_date: String,
     status: String,
-    tax_treatment: String,
     billing_name_snapshot: String,
     billing_contact_snapshot: Option<String>,
     billing_address1_snapshot: String,
@@ -128,7 +168,6 @@ struct Invoice {
     payments_total_cents: i64,
     balance_due_cents: i64,
     sent_at: Option<String>,
-    last_emailed_at: Option<String>,
     voided_at: Option<String>,
     pdf_path: Option<String>,
     pdf_generated_at: Option<String>,
@@ -145,8 +184,11 @@ struct InvoiceLineItem {
     description: String,
     quantity: String,
     unit_price_cents: i64,
+    discount_type: String,
+    discount_value: i64,
+    tax_category: String,
     line_subtotal_cents: i64,
-    is_taxable: bool,
+    line_tax_cents: i64,
 }
 
 #[derive(Serialize)]
@@ -178,7 +220,9 @@ struct DraftLineItemInput {
     description: String,
     quantity: String,
     unit_price_cents: i64,
-    is_taxable: bool,
+    discount_type: String,
+    discount_value: i64,
+    tax_category: String,
 }
 
 #[derive(Deserialize)]
@@ -190,7 +234,6 @@ struct InvoiceDraftPayload {
     invoice_date: String,
     due_date: String,
     status_intent: String,
-    tax_treatment: String,
     notes: String,
     billing_name_snapshot: String,
     billing_contact_snapshot: String,
@@ -249,17 +292,30 @@ fn apply_migration_if_needed(
     Ok(())
 }
 
-fn basis_points_for_treatment(tax_treatment: &str) -> i64 {
-    match tax_treatment {
+fn line_subtotal_cents(quantity: &str, unit_price_cents: i64) -> i64 {
+    let parsed = quantity.parse::<f64>().ok().unwrap_or(0.0);
+    (parsed * unit_price_cents as f64).round() as i64
+}
+
+fn discount_adjusted_subtotal_cents(line: &DraftLineItemInput) -> i64 {
+    let raw = line_subtotal_cents(&line.quantity, line.unit_price_cents).max(0);
+    let discount_value = line.discount_value.max(0);
+    match line.discount_type.as_str() {
+        "PERCENT" => {
+            let bps = discount_value.min(10_000);
+            (raw - ((raw as f64 * bps as f64 / 10000.0).round() as i64)).max(0)
+        }
+        "FIXED" => (raw - discount_value).max(0),
+        _ => raw,
+    }
+}
+
+fn tax_basis_points(category: &str) -> i64 {
+    match category {
         "RATE_100" => 100,
         "RATE_635" => 635,
         _ => 0,
     }
-}
-
-fn line_subtotal_cents(quantity: &str, unit_price_cents: i64) -> i64 {
-    let parsed = quantity.parse::<f64>().ok().unwrap_or(0.0);
-    (parsed * unit_price_cents as f64).round() as i64
 }
 
 fn reconcile_status(
@@ -334,7 +390,6 @@ fn invoice_from_row(row: &Row<'_>) -> Result<Invoice, rusqlite::Error> {
         invoice_date: row.get("invoice_date")?,
         due_date: row.get("due_date")?,
         status: row.get("status")?,
-        tax_treatment: row.get("tax_treatment")?,
         billing_name_snapshot: row.get("billing_name_snapshot")?,
         billing_contact_snapshot: row.get("billing_contact_snapshot")?,
         billing_address1_snapshot: row.get("billing_address_1_snapshot")?,
@@ -352,7 +407,6 @@ fn invoice_from_row(row: &Row<'_>) -> Result<Invoice, rusqlite::Error> {
         payments_total_cents: row.get("payments_total_cents")?,
         balance_due_cents: row.get("balance_due_cents")?,
         sent_at: row.get("sent_at")?,
-        last_emailed_at: row.get("last_emailed_at")?,
         voided_at: row.get("voided_at")?,
         pdf_path: row.get("pdf_path")?,
         pdf_generated_at: row.get("pdf_generated_at")?,
@@ -371,7 +425,7 @@ fn load_invoice_detail(
         invoice_from_row,
     )?;
 
-    let mut line_statement = connection.prepare("SELECT id, invoice_id, sort_order, description, quantity, unit_price_cents, line_subtotal_cents, is_taxable FROM invoice_line_items WHERE invoice_id = ?1 ORDER BY sort_order")?;
+    let mut line_statement = connection.prepare("SELECT id, invoice_id, sort_order, description, quantity, unit_price_cents, discount_type, discount_value, tax_category, line_subtotal_cents, line_tax_cents FROM invoice_line_items WHERE invoice_id = ?1 ORDER BY sort_order")?;
     let line_items = line_statement
         .query_map([invoice_id], |row| {
             Ok(InvoiceLineItem {
@@ -381,8 +435,11 @@ fn load_invoice_detail(
                 description: row.get(3)?,
                 quantity: row.get(4)?,
                 unit_price_cents: row.get(5)?,
-                line_subtotal_cents: row.get(6)?,
-                is_taxable: row.get::<_, i64>(7)? == 1,
+                discount_type: row.get(6)?,
+                discount_value: row.get(7)?,
+                tax_category: row.get(8)?,
+                line_subtotal_cents: row.get(9)?,
+                line_tax_cents: row.get(10)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -433,6 +490,11 @@ fn run_migrations(app: tauri::AppHandle) -> Result<(), AppError> {
         &connection,
         "0004_backup_and_report_indexes.sql",
         include_str!("../../src/lib/db/migrations/0004_backup_and_report_indexes.sql"),
+    )?;
+    apply_migration_if_needed(
+        &connection,
+        "0005_line_tax_discount_saved_items.sql",
+        include_str!("../../src/lib/db/migrations/0005_line_tax_discount_saved_items.sql"),
     )?;
     Ok(())
 }
@@ -526,6 +588,151 @@ fn create_customer(
 }
 
 #[tauri::command]
+fn update_customer(
+    app: tauri::AppHandle,
+    input: UpdateCustomerInput,
+) -> Result<Customer, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    connection.execute(
+        "UPDATE customers SET
+            business_name = ?1,
+            contact_name = NULLIF(?2, ''),
+            billing_address_1 = ?3,
+            billing_address_2 = NULLIF(?4, ''),
+            city = ?5,
+            state = ?6,
+            zip = ?7,
+            email = NULLIF(?8, ''),
+            updated_at = datetime('now')
+         WHERE id = ?9",
+        params![
+            input.business_name,
+            input.contact_name,
+            input.billing_address1,
+            input.billing_address2,
+            input.city,
+            input.state,
+            input.zip,
+            input.email,
+            input.id
+        ],
+    )?;
+
+    let customer = connection.query_row(
+        "SELECT id, business_name, contact_name, billing_address_1, billing_address_2, city, state, zip, email, phone, notes, default_tax_treatment, default_software_type, is_active, created_at, updated_at FROM customers WHERE id = ?1",
+        [input.id],
+        |row| {
+            Ok(Customer {
+                id: row.get(0)?,
+                business_name: row.get(1)?,
+                contact_name: row.get(2)?,
+                billing_address1: row.get(3)?,
+                billing_address2: row.get(4)?,
+                city: row.get(5)?,
+                state: row.get(6)?,
+                zip: row.get(7)?,
+                email: row.get(8)?,
+                phone: row.get(9)?,
+                notes: row.get(10)?,
+                default_tax_treatment: row.get(11)?,
+                default_software_type: row.get(12)?,
+                is_active: row.get::<_, i64>(13)? == 1,
+                created_at: row.get(14)?,
+                updated_at: row.get(15)?,
+            })
+        },
+    )?;
+    Ok(customer)
+}
+
+#[tauri::command]
+fn list_saved_billing_items(app: tauri::AppHandle) -> Result<Vec<SavedBillingItem>, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    let mut stmt = connection.prepare(
+        "SELECT id, item_name, default_price_cents, tax_category, created_at, updated_at
+         FROM saved_billing_items ORDER BY item_name ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(SavedBillingItem {
+                id: row.get(0)?,
+                item_name: row.get(1)?,
+                default_price_cents: row.get(2)?,
+                tax_category: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+#[tauri::command]
+fn create_saved_billing_item(
+    app: tauri::AppHandle,
+    input: SavedBillingItemInput,
+) -> Result<SavedBillingItem, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    connection.execute(
+        "INSERT INTO saved_billing_items(item_name, default_price_cents, tax_category, created_at, updated_at)
+         VALUES(?1, ?2, ?3, datetime('now'), datetime('now'))",
+        params![input.item_name, input.default_price_cents.max(0), input.tax_category],
+    )?;
+    let id = connection.last_insert_rowid();
+    let item = connection.query_row(
+        "SELECT id, item_name, default_price_cents, tax_category, created_at, updated_at FROM saved_billing_items WHERE id = ?1",
+        [id],
+        |row| {
+            Ok(SavedBillingItem {
+                id: row.get(0)?,
+                item_name: row.get(1)?,
+                default_price_cents: row.get(2)?,
+                tax_category: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        },
+    )?;
+    Ok(item)
+}
+
+#[tauri::command]
+fn update_saved_billing_item(
+    app: tauri::AppHandle,
+    input: UpdateSavedBillingItemInput,
+) -> Result<SavedBillingItem, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    connection.execute(
+        "UPDATE saved_billing_items
+         SET item_name = ?1, default_price_cents = ?2, tax_category = ?3, updated_at = datetime('now')
+         WHERE id = ?4",
+        params![input.item_name, input.default_price_cents.max(0), input.tax_category, input.id],
+    )?;
+    let item = connection.query_row(
+        "SELECT id, item_name, default_price_cents, tax_category, created_at, updated_at FROM saved_billing_items WHERE id = ?1",
+        [input.id],
+        |row| {
+            Ok(SavedBillingItem {
+                id: row.get(0)?,
+                item_name: row.get(1)?,
+                default_price_cents: row.get(2)?,
+                tax_category: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        },
+    )?;
+    Ok(item)
+}
+
+#[tauri::command]
+fn delete_saved_billing_item(app: tauri::AppHandle, item_id: i64) -> Result<bool, AppError> {
+    let connection = Connection::open(db_path(&app)?)?;
+    let count = connection.execute("DELETE FROM saved_billing_items WHERE id = ?1", [item_id])?;
+    Ok(count > 0)
+}
+
+#[tauri::command]
 fn list_invoices(
     app: tauri::AppHandle,
     filters: InvoiceListFilters,
@@ -610,24 +817,31 @@ fn save_invoice_draft(
     let subtotal_cents = payload
         .line_items
         .iter()
-        .map(|line| line_subtotal_cents(&line.quantity, line.unit_price_cents))
+        .map(discount_adjusted_subtotal_cents)
         .sum::<i64>();
 
     let taxable_subtotal_cents = payload
         .line_items
         .iter()
         .map(|line| {
-            if line.is_taxable {
-                line_subtotal_cents(&line.quantity, line.unit_price_cents)
-            } else {
+            let subtotal = discount_adjusted_subtotal_cents(line);
+            if line.tax_category == "NON_TAXABLE" {
                 0
+            } else {
+                subtotal
             }
         })
         .sum::<i64>();
 
-    let tax_rate_basis_points = basis_points_for_treatment(payload.tax_treatment.as_str());
-    let tax_cents =
-        ((taxable_subtotal_cents * tax_rate_basis_points) as f64 / 10000.0).round() as i64;
+    let tax_cents = payload
+        .line_items
+        .iter()
+        .map(|line| {
+            let subtotal = discount_adjusted_subtotal_cents(line);
+            ((subtotal * tax_basis_points(&line.tax_category)) as f64 / 10000.0).round() as i64
+        })
+        .sum::<i64>();
+
     let total_cents = subtotal_cents + tax_cents;
 
     let invoice_id = if let Some(id) = payload.id {
@@ -659,33 +873,32 @@ fn save_invoice_draft(
               invoice_date = ?3,
               due_date = ?4,
               status = ?5,
-              tax_treatment = ?6,
-              billing_name_snapshot = ?7,
-              billing_contact_snapshot = NULLIF(?8, ''),
-              billing_address_1_snapshot = ?9,
-              billing_address_2_snapshot = NULLIF(?10, ''),
-              billing_city_snapshot = ?11,
-              billing_state_snapshot = ?12,
-              billing_zip_snapshot = ?13,
-              billing_email_snapshot = NULLIF(?14, ''),
-              notes = NULLIF(?15, ''),
-              subtotal_cents = ?16,
-              taxable_subtotal_cents = ?17,
-              tax_rate_basis_points = ?18,
-              tax_cents = ?19,
-              total_cents = ?20,
-              payments_total_cents = ?21,
-              balance_due_cents = ?22,
-              sent_at = CASE WHEN ?23 = 'Sent to Client' AND sent_at IS NULL THEN datetime('now') ELSE sent_at END,
+              tax_treatment = 'NON_TAXABLE',
+              billing_name_snapshot = ?6,
+              billing_contact_snapshot = NULLIF(?7, ''),
+              billing_address_1_snapshot = ?8,
+              billing_address_2_snapshot = NULLIF(?9, ''),
+              billing_city_snapshot = ?10,
+              billing_state_snapshot = ?11,
+              billing_zip_snapshot = ?12,
+              billing_email_snapshot = NULLIF(?13, ''),
+              notes = NULLIF(?14, ''),
+              subtotal_cents = ?15,
+              taxable_subtotal_cents = ?16,
+              tax_rate_basis_points = 0,
+              tax_cents = ?17,
+              total_cents = ?18,
+              payments_total_cents = ?19,
+              balance_due_cents = ?20,
+              sent_at = CASE WHEN ?21 = 'Sent to Client' AND sent_at IS NULL THEN datetime('now') ELSE sent_at END,
               updated_at = datetime('now')
-              WHERE id = ?24",
+              WHERE id = ?22",
             params![
                 payload.software_type,
                 payload.customer_id,
                 payload.invoice_date,
                 payload.due_date,
                 status,
-                payload.tax_treatment,
                 payload.billing_name_snapshot,
                 payload.billing_contact_snapshot,
                 payload.billing_address1_snapshot,
@@ -697,7 +910,6 @@ fn save_invoice_draft(
                 payload.notes,
                 subtotal_cents,
                 taxable_subtotal_cents,
-                tax_rate_basis_points,
                 tax_cents,
                 total_cents,
                 payments_total,
@@ -740,7 +952,7 @@ fn save_invoice_draft(
               billing_city_snapshot, billing_state_snapshot, billing_zip_snapshot, billing_email_snapshot, notes,
               subtotal_cents, taxable_subtotal_cents, tax_rate_basis_points, tax_cents, total_cents,
               payments_total_cents, balance_due_cents, sent_at, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULLIF(?11, ''), ?12, NULLIF(?13, ''), ?14, ?15, ?16, NULLIF(?17, ''), NULLIF(?18, ''), ?19, ?20, ?21, ?22, ?23, 0, ?24, CASE WHEN ?25 = 'Sent to Client' THEN datetime('now') ELSE NULL END, datetime('now'), datetime('now'))",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'NON_TAXABLE', ?9, NULLIF(?10, ''), ?11, NULLIF(?12, ''), ?13, ?14, ?15, NULLIF(?16, ''), NULLIF(?17, ''), ?18, ?19, 0, ?20, ?21, 0, ?22, CASE WHEN ?23 = 'Sent to Client' THEN datetime('now') ELSE NULL END, datetime('now'), datetime('now'))",
             params![
                 invoice_number,
                 year,
@@ -750,7 +962,6 @@ fn save_invoice_draft(
                 payload.invoice_date,
                 payload.due_date,
                 status,
-                payload.tax_treatment,
                 payload.billing_name_snapshot,
                 payload.billing_contact_snapshot,
                 payload.billing_address1_snapshot,
@@ -762,7 +973,6 @@ fn save_invoice_draft(
                 payload.notes,
                 subtotal_cents,
                 taxable_subtotal_cents,
-                tax_rate_basis_points,
                 tax_cents,
                 total_cents,
                 balance_due,
@@ -783,11 +993,14 @@ fn save_invoice_draft(
             continue;
         }
 
-        let line_subtotal = line_subtotal_cents(&line.quantity, line.unit_price_cents);
+        let line_subtotal = discount_adjusted_subtotal_cents(line);
+        let line_tax_cents = ((line_subtotal * tax_basis_points(&line.tax_category)) as f64
+            / 10000.0)
+            .round() as i64;
         transaction.execute(
-            "INSERT INTO invoice_line_items(invoice_id, sort_order, description, quantity, unit_price_cents, line_subtotal_cents, is_taxable, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'), datetime('now'))",
-            params![invoice_id, line.sort_order, line.description, line.quantity, line.unit_price_cents, line_subtotal, if line.is_taxable { 1 } else { 0 }],
+            "INSERT INTO invoice_line_items(invoice_id, sort_order, description, quantity, unit_price_cents, discount_type, discount_value, tax_category, line_subtotal_cents, line_tax_cents, is_taxable, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'), datetime('now'))",
+            params![invoice_id, line.sort_order, line.description, line.quantity, line.unit_price_cents, line.discount_type, line.discount_value.max(0), line.tax_category, line_subtotal, line_tax_cents, if line.tax_category == "NON_TAXABLE" { 0 } else { 1 }],
         )?;
     }
 
@@ -889,7 +1102,6 @@ struct DocumentSettings {
     business_city: String,
     business_state: String,
     business_zip: String,
-    logo_asset_path: Option<String>,
     invoice_footer_notes: Option<String>,
 }
 
@@ -902,15 +1114,7 @@ struct UpdateDocumentSettingsInput {
     business_city: String,
     business_state: String,
     business_zip: String,
-    logo_asset_path: Option<String>,
     invoice_footer_notes: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ImportLogoInput {
-    filename: String,
-    bytes: Vec<u8>,
 }
 
 #[derive(Serialize)]
@@ -933,7 +1137,7 @@ fn ensure_default_settings(connection: &Connection) -> Result<(), AppError> {
 fn load_document_settings(connection: &Connection) -> Result<DocumentSettings, AppError> {
     ensure_default_settings(connection)?;
     let settings = connection.query_row(
-        "SELECT business_name, COALESCE(business_address_1,''), COALESCE(business_address_2,''), COALESCE(business_city,''), COALESCE(business_state,''), COALESCE(business_zip,''), logo_asset_path, invoice_footer_notes FROM app_settings WHERE id = 1",
+        "SELECT business_name, COALESCE(business_address_1,''), COALESCE(business_address_2,''), COALESCE(business_city,''), COALESCE(business_state,''), COALESCE(business_zip,''), invoice_footer_notes FROM app_settings WHERE id = 1",
         [],
         |row| {
             Ok(DocumentSettings {
@@ -943,8 +1147,7 @@ fn load_document_settings(connection: &Connection) -> Result<DocumentSettings, A
                 business_city: row.get(3)?,
                 business_state: row.get(4)?,
                 business_zip: row.get(5)?,
-                logo_asset_path: row.get(6)?,
-                invoice_footer_notes: row.get(7)?,
+                invoice_footer_notes: row.get(6)?,
             })
         },
     )?;
@@ -972,8 +1175,7 @@ fn update_document_settings(
             business_city = NULLIF(?4,''),
             business_state = NULLIF(?5,''),
             business_zip = NULLIF(?6,''),
-            logo_asset_path = ?7,
-            invoice_footer_notes = NULLIF(?8,''),
+            invoice_footer_notes = NULLIF(?7,''),
             updated_at = datetime('now')
             WHERE id = 1",
         params![
@@ -983,29 +1185,10 @@ fn update_document_settings(
             input.business_city,
             input.business_state,
             input.business_zip,
-            input.logo_asset_path,
             input.invoice_footer_notes,
         ],
     )?;
     load_document_settings(&connection)
-}
-
-#[tauri::command]
-fn import_logo_asset(app: tauri::AppHandle, input: ImportLogoInput) -> Result<String, AppError> {
-    validate_logo_filename(&input.filename).map_err(AppError::Validation)?;
-    let app_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| AppError::DirectoryUnavailable)?;
-    fs::create_dir_all(&app_dir)?;
-    let path = import_logo(&app_dir, &input.filename, &input.bytes)?;
-    let connection = Connection::open(db_path(&app)?)?;
-    ensure_default_settings(&connection)?;
-    connection.execute(
-        "UPDATE app_settings SET logo_asset_path = ?1, updated_at = datetime('now') WHERE id = 1",
-        [path.to_string_lossy().to_string()],
-    )?;
-    Ok(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -1076,17 +1259,14 @@ fn generate_invoice_pdf(
         }
     }
 
-    let tax_label = match detail.invoice.tax_treatment.as_str() {
-        "RATE_100" => "1.00%",
-        "RATE_635" => "6.35%",
-        _ => "Non-taxable",
-    }
-    .to_string();
+    let tax_label = "Line-level tax".to_string();
 
     let template_data = InvoicePdfTemplateData {
         business_name: settings.business_name,
         business_address_lines,
-        logo_path: settings.logo_asset_path.clone(),
+        logo_path: Some(
+            "/home/pj/Desktop/InvoiceManager/src-tauri/assets/logo/logo.png".to_string(),
+        ),
         invoice_number: detail.invoice.invoice_number.clone(),
         invoice_date: detail.invoice.invoice_date.clone(),
         due_date: detail.invoice.due_date.clone(),
@@ -1117,13 +1297,13 @@ fn generate_invoice_pdf(
             .or(settings.invoice_footer_notes.clone()),
     };
 
-    let app_dir = app
+    let desktop_dir = app
         .path()
-        .app_data_dir()
+        .desktop_dir()
         .map_err(|_| AppError::DirectoryUnavailable)?;
-    let pdf_dir = ensure_invoice_pdf_dir(&app_dir)?;
+    fs::create_dir_all(&desktop_dir)?;
     let filename = canonical_invoice_pdf_filename(&detail.invoice.invoice_number);
-    let pdf_path = pdf_dir.join(filename);
+    let pdf_path = desktop_dir.join(filename);
 
     render_invoice_pdf(&pdf_path, &template_data).map_err(AppError::Validation)?;
 
@@ -1597,15 +1777,16 @@ fn build_report_bundle(
 
     let tax = connection.query_row(
         "SELECT
-            COALESCE(SUM(CASE WHEN tax_treatment = 'RATE_100' THEN taxable_subtotal_cents ELSE 0 END),0),
-            COALESCE(SUM(CASE WHEN tax_treatment = 'RATE_100' THEN tax_cents ELSE 0 END),0),
-            COALESCE(SUM(CASE WHEN tax_treatment = 'RATE_635' THEN taxable_subtotal_cents ELSE 0 END),0),
-            COALESCE(SUM(CASE WHEN tax_treatment = 'RATE_635' THEN tax_cents ELSE 0 END),0),
-            COALESCE(SUM(CASE WHEN tax_treatment = 'NON_TAXABLE' THEN subtotal_cents ELSE 0 END),0),
-            COALESCE(SUM(total_cents),0),
-            COALESCE(SUM(payments_total_cents),0)
-         FROM invoices
-         WHERE invoice_date >= ?1 AND invoice_date < ?2",
+            COALESCE(SUM(CASE WHEN li.tax_category = 'RATE_100' THEN li.line_subtotal_cents ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN li.tax_category = 'RATE_100' THEN li.line_tax_cents ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN li.tax_category = 'RATE_635' THEN li.line_subtotal_cents ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN li.tax_category = 'RATE_635' THEN li.line_tax_cents ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN li.tax_category = 'NON_TAXABLE' THEN li.line_subtotal_cents ELSE 0 END),0),
+            COALESCE(SUM(DISTINCT i.total_cents),0),
+            COALESCE(SUM(DISTINCT i.payments_total_cents),0)
+         FROM invoices i
+         LEFT JOIN invoice_line_items li ON li.invoice_id = i.id
+         WHERE i.invoice_date >= ?1 AND i.invoice_date < ?2",
         params![start_date, next_month_start],
         |row| {
             Ok(MonthlyTaxSummary {
@@ -1718,176 +1899,6 @@ fn build_report_bundle(
 fn get_report_bundle(app: tauri::AppHandle, input: ReportInput) -> Result<ReportBundle, AppError> {
     let connection = Connection::open(db_path(&app)?)?;
     build_report_bundle(&connection, &input)
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct EmailSettings {
-    subject_template: String,
-    body_template: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EmailSettingsInput {
-    subject_template: String,
-    body_template: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PrepareEmailResult {
-    recipient: String,
-    subject: String,
-    body: String,
-    mail_client_opened: bool,
-    attachment_automated: bool,
-    pdf_opened_for_manual_attach: bool,
-    note: String,
-}
-
-fn default_email_subject() -> String {
-    "Invoice {{invoiceNumber}} from North Parade".to_string()
-}
-
-fn default_email_body() -> String {
-    "Hi {{customerName}},
-
-Please find invoice {{invoiceNumber}} attached.
-Due date: {{dueDate}}
-Total: {{total}}
-Balance due: {{balanceDue}}
-
-Thank you."
-        .to_string()
-}
-
-fn load_email_settings(connection: &Connection) -> Result<EmailSettings, AppError> {
-    ensure_default_settings(connection)?;
-    let (subject, body) = connection.query_row(
-        "SELECT email_subject_template, email_body_template FROM app_settings WHERE id = 1",
-        [],
-        |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-            ))
-        },
-    )?;
-
-    Ok(EmailSettings {
-        subject_template: subject.unwrap_or_else(default_email_subject),
-        body_template: body.unwrap_or_else(default_email_body),
-    })
-}
-
-fn interpolate_template(template: &str, replacements: &[(&str, String)]) -> String {
-    replacements
-        .iter()
-        .fold(template.to_string(), |acc, (key, value)| {
-            acc.replace(key, value)
-        })
-}
-
-#[tauri::command]
-fn get_email_settings(app: tauri::AppHandle) -> Result<EmailSettings, AppError> {
-    let connection = Connection::open(db_path(&app)?)?;
-    load_email_settings(&connection)
-}
-
-#[tauri::command]
-fn save_email_settings(
-    app: tauri::AppHandle,
-    input: EmailSettingsInput,
-) -> Result<EmailSettings, AppError> {
-    let connection = Connection::open(db_path(&app)?)?;
-    ensure_default_settings(&connection)?;
-    connection.execute(
-        "UPDATE app_settings SET email_subject_template = NULLIF(?1, ''), email_body_template = NULLIF(?2, ''), updated_at = datetime('now') WHERE id = 1",
-        params![input.subject_template, input.body_template],
-    )?;
-
-    load_email_settings(&connection)
-}
-
-#[tauri::command]
-fn prepare_invoice_email(
-    app: tauri::AppHandle,
-    invoice_id: i64,
-) -> Result<PrepareEmailResult, AppError> {
-    let connection = Connection::open(db_path(&app)?)?;
-    let invoice = connection.query_row(
-        "SELECT invoice_number, billing_name_snapshot, COALESCE(billing_email_snapshot, ''), due_date, total_cents, balance_due_cents, pdf_path FROM invoices WHERE id = ?1",
-        [invoice_id],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ))
-        },
-    )?;
-
-    let settings = load_email_settings(&connection)?;
-    let total = format!("${:.2}", invoice.4 as f64 / 100.0);
-    let balance = format!("${:.2}", invoice.5 as f64 / 100.0);
-
-    let replacements = [
-        ("{{invoiceNumber}}", invoice.0.clone()),
-        ("{{customerName}}", invoice.1.clone()),
-        ("{{dueDate}}", invoice.3.clone()),
-        ("{{total}}", total),
-        ("{{balanceDue}}", balance),
-    ];
-
-    let subject = interpolate_template(&settings.subject_template, &replacements);
-    let body = interpolate_template(&settings.body_template, &replacements);
-
-    let recipient = invoice.2.trim().to_string();
-    let mailto = format!(
-        "mailto:{}?subject={}&body={}",
-        urlencoding::encode(&recipient),
-        urlencoding::encode(&subject),
-        urlencoding::encode(&body)
-    );
-
-    opener::open(mailto)
-        .map_err(|err| AppError::Validation(format!("Unable to open mail client: {err}")))?;
-
-    let mut pdf_opened = false;
-    if let Some(path) = invoice.6 {
-        if !path.trim().is_empty() && PathBuf::from(&path).exists() {
-            let _ = opener::open(path);
-            pdf_opened = true;
-        }
-    }
-
-    connection.execute(
-        "UPDATE invoices SET last_emailed_at = datetime('now'), updated_at = datetime('now') WHERE id = ?1",
-        [invoice_id],
-    )?;
-    connection.execute(
-        "INSERT INTO invoice_events(invoice_id, event_type, event_timestamp, event_note) VALUES(?1, 'email_prepared', datetime('now'), 'Email draft prepared')",
-        [invoice_id],
-    )?;
-
-    Ok(PrepareEmailResult {
-        recipient,
-        subject,
-        body,
-        mail_client_opened: true,
-        attachment_automated: false,
-        pdf_opened_for_manual_attach: pdf_opened,
-        note: if pdf_opened {
-            "Mail client opened and invoice PDF opened for manual attachment.".to_string()
-        } else {
-            "Mail client opened. Generate/open the invoice PDF to attach manually.".to_string()
-        },
-    })
 }
 
 #[derive(Deserialize)]
@@ -2051,13 +2062,17 @@ fn main() {
             db_health_check,
             list_customers,
             create_customer,
+            update_customer,
+            list_saved_billing_items,
+            create_saved_billing_item,
+            update_saved_billing_item,
+            delete_saved_billing_item,
             list_invoices,
             get_invoice_detail,
             save_invoice_draft,
             record_payment,
             get_document_settings,
             update_document_settings,
-            import_logo_asset,
             generate_invoice_pdf,
             open_invoice_pdf,
             get_backup_status,
@@ -2067,9 +2082,6 @@ fn main() {
             run_backup_now,
             run_scheduled_backup_if_due,
             get_report_bundle,
-            get_email_settings,
-            save_email_settings,
-            prepare_invoice_email,
             export_report_csv
         ])
         .run(tauri::generate_context!())

@@ -8,10 +8,9 @@ interface Props {
   onOpenInvoice: (invoiceId: number) => void;
   onCreateInvoice: () => void;
   onGeneratePdf: (invoiceId: number) => void;
-  onPrepareEmail: (invoiceId: number) => void;
 }
 
-export function InvoiceListPanel({ invoices, filters, onFiltersChange, onOpenInvoice, onCreateInvoice, onGeneratePdf, onPrepareEmail }: Props): JSX.Element {
+export function InvoiceListPanel({ invoices, filters, onFiltersChange, onOpenInvoice, onCreateInvoice, onGeneratePdf }: Props): JSX.Element {
   return (
     <div className="card">
       <div className="row-between">
@@ -87,7 +86,6 @@ export function InvoiceListPanel({ invoices, filters, onFiltersChange, onOpenInv
               <td className="row-gap">
                 <button onClick={() => onOpenInvoice(invoice.id)}>Open</button>
                 <button onClick={() => onGeneratePdf(invoice.id)}>Generate PDF</button>
-                <button onClick={() => onPrepareEmail(invoice.id)}>Prepare Email</button>
               </td>
             </tr>
           ))}

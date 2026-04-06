@@ -1,7 +1,3 @@
-import { TaxTreatment } from '../types/entities';
-
-const validTaxTreatments: TaxTreatment[] = ['NON_TAXABLE', 'RATE_100', 'RATE_635'];
-
 export function assertNonNegativeCents(value: number, fieldName: string): void {
   if (!Number.isInteger(value) || value < 0) {
     throw new Error(`${fieldName} must be a non-negative integer cents value`);
@@ -13,7 +9,6 @@ export function validateInvoiceDraft(input: {
   softwareType: string;
   invoiceDate: string;
   dueDate: string;
-  taxTreatment: string;
 }): string[] {
   const errors: string[] = [];
 
@@ -21,9 +16,6 @@ export function validateInvoiceDraft(input: {
   if (!input.softwareType) errors.push('Software type is required.');
   if (!input.invoiceDate) errors.push('Invoice date is required.');
   if (!input.dueDate) errors.push('Due date is required.');
-  if (!validTaxTreatments.includes(input.taxTreatment as TaxTreatment)) {
-    errors.push('Tax treatment must be Non-taxable, 1.00%, or 6.35%.');
-  }
 
   return errors;
 }

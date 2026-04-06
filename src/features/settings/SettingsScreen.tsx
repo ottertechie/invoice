@@ -1,9 +1,14 @@
-import { useEffect, useState, type ChangeEvent } from 'react';
+import { useEffect, useState } from 'react';
 import { backupService } from '../backup/services/backupService';
-import { BackupLogRecord } from '../../lib/types/entities';
-import { loadDocumentSettings, saveDocumentSettings, uploadLogoAsset } from '../../lib/pdf/services/brandingAssetService';
-import { emailService } from '../email/services/emailService';
-import { defaultEmailBodyTemplate, defaultEmailSubjectTemplate } from '../../lib/domain/templates/emailTemplateService';
+import { BackupLogRecord, SavedBillingItem, TaxCategory } from '../../lib/types/entities';
+import { loadDocumentSettings, saveDocumentSettings, FIXED_LOGO_PATH } from '../../lib/pdf/services/brandingAssetService';
+import {
+  addSavedBillingItem,
+  editSavedBillingItem,
+  fetchSavedBillingItems,
+  removeSavedBillingItem
+} from './services/savedBillingItemService';
+import { centsToDollarsInput, parseDollarsToCents } from '../../lib/formatting/currencyInput';
 
 export function SettingsScreen(): JSX.Element {
   const [businessName, setBusinessName] = useState('');
@@ -13,10 +18,12 @@ export function SettingsScreen(): JSX.Element {
   const [businessState, setBusinessState] = useState('');
   const [businessZip, setBusinessZip] = useState('');
   const [invoiceFooterNotes, setInvoiceFooterNotes] = useState('');
-  const [logoAssetPath, setLogoAssetPath] = useState<string | null>(null);
 
-  const [emailSubjectTemplate, setEmailSubjectTemplate] = useState(defaultEmailSubjectTemplate());
-  const [emailBodyTemplate, setEmailBodyTemplate] = useState(defaultEmailBodyTemplate());
+  const [savedItems, setSavedItems] = useState<SavedBillingItem[]>([]);
+  const [editingItemId, setEditingItemId] = useState<number | null>(null);
+  const [itemName, setItemName] = useState('');
+  const [defaultPriceInput, setDefaultPriceInput] = useState('0.00');
+  const [itemTaxCategory, setItemTaxCategory] = useState<TaxCategory>('NON_TAXABLE');
 
   const [backupEnabled, setBackupEnabled] = useState(false);
   const [backupNetworkPath, setBackupNetworkPath] = useState('');
@@ -35,14 +42,10 @@ export function SettingsScreen(): JSX.Element {
       setBusinessCity(settings.businessCity);
       setBusinessState(settings.businessState);
       setBusinessZip(settings.businessZip);
-      setLogoAssetPath(settings.logoAssetPath);
       setInvoiceFooterNotes(settings.invoiceFooterNotes ?? '');
     });
 
-    emailService.getSettings().then((settings) => {
-      setEmailSubjectTemplate(settings.subjectTemplate || defaultEmailSubjectTemplate());
-      setEmailBodyTemplate(settings.bodyTemplate || defaultEmailBodyTemplate());
-    });
+    fetchSavedBillingItems().then(setSavedItems);
 
     backupService.getStatus().then((status) => {
       setBackupEnabled(status.backupEnabled);
@@ -56,26 +59,36 @@ export function SettingsScreen(): JSX.Element {
   }, []);
 
   const saveDocumentSection = async (): Promise<void> => {
-    const updated = await saveDocumentSettings({
+    await saveDocumentSettings({
       businessName,
       businessAddress1,
       businessAddress2,
       businessCity,
       businessState,
       businessZip,
-      logoAssetPath,
       invoiceFooterNotes
     });
-    setLogoAssetPath(updated.logoAssetPath);
     setMessage('Document settings saved.');
   };
 
-  const saveEmailSection = async (): Promise<void> => {
-    await emailService.saveSettings({
-      subjectTemplate: emailSubjectTemplate,
-      bodyTemplate: emailBodyTemplate
-    });
-    setMessage('Email templates saved.');
+  const clearItemForm = (): void => {
+    setEditingItemId(null);
+    setItemName('');
+    setDefaultPriceInput('0.00');
+    setItemTaxCategory('NON_TAXABLE');
+  };
+
+  const saveItem = async (): Promise<void> => {
+    const defaultPriceCents = parseDollarsToCents(defaultPriceInput);
+    if (editingItemId) {
+      await editSavedBillingItem({ id: editingItemId, itemName, defaultPriceCents, taxCategory: itemTaxCategory });
+      setMessage('Saved billing item updated.');
+    } else {
+      await addSavedBillingItem({ itemName, defaultPriceCents, taxCategory: itemTaxCategory });
+      setMessage('Saved billing item added.');
+    }
+    setSavedItems(await fetchSavedBillingItems());
+    clearItemForm();
   };
 
   const saveBackupSection = async (): Promise<void> => {
@@ -104,20 +117,6 @@ export function SettingsScreen(): JSX.Element {
     }
 
     setMessage(`Backup failed: ${result.errorMessage ?? 'Unknown error'}`);
-  };
-
-  const onLogoChange = async (event: ChangeEvent<HTMLInputElement>): Promise<void> => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-
-    if (!['image/png', 'image/jpeg'].includes(file.type)) {
-      setMessage('Logo must be PNG or JPEG.');
-      return;
-    }
-
-    const path = await uploadLogoAsset(file);
-    setLogoAssetPath(path);
-    setMessage('Logo uploaded into app-managed branding storage.');
   };
 
   return (
@@ -155,20 +154,63 @@ export function SettingsScreen(): JSX.Element {
         Invoice footer notes / payment terms
         <textarea value={invoiceFooterNotes} onChange={(event) => setInvoiceFooterNotes(event.target.value)} />
       </label>
-      <input type="file" accept="image/png,image/jpeg" onChange={onLogoChange} />
-      <p>Current logo path: {logoAssetPath ?? 'No logo configured.'}</p>
+      <p>Logo file is fixed to: {FIXED_LOGO_PATH}</p>
       <button onClick={saveDocumentSection}>Save document settings</button>
 
-      <h3>Email templates</h3>
-      <label>
-        Subject template
-        <input value={emailSubjectTemplate} onChange={(event) => setEmailSubjectTemplate(event.target.value)} />
-      </label>
-      <label>
-        Body template
-        <textarea value={emailBodyTemplate} onChange={(event) => setEmailBodyTemplate(event.target.value)} />
-      </label>
-      <button onClick={saveEmailSection}>Save email templates</button>
+      <h3>Saved billing items</h3>
+      <div className="header-grid">
+        <input placeholder="Item name" value={itemName} onChange={(event) => setItemName(event.target.value)} />
+        <input placeholder="Default price" value={defaultPriceInput} onChange={(event) => setDefaultPriceInput(event.target.value)} />
+        <select value={itemTaxCategory} onChange={(event) => setItemTaxCategory(event.target.value as TaxCategory)}>
+          <option value="NON_TAXABLE">Non-taxable</option>
+          <option value="RATE_100">1.0%</option>
+          <option value="RATE_635">6.35%</option>
+        </select>
+      </div>
+      <div className="row-gap">
+        <button onClick={saveItem}>{editingItemId ? 'Update item' : 'Add item'}</button>
+        {editingItemId && <button onClick={clearItemForm}>Cancel edit</button>}
+      </div>
+      <table className="invoice-table">
+        <thead>
+          <tr>
+            <th>Item</th>
+            <th>Default price</th>
+            <th>Tax category</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {savedItems.map((item) => (
+            <tr key={item.id}>
+              <td>{item.itemName}</td>
+              <td>{centsToDollarsInput(item.defaultPriceCents)}</td>
+              <td>{item.taxCategory}</td>
+              <td className="row-gap">
+                <button
+                  onClick={() => {
+                    setEditingItemId(item.id);
+                    setItemName(item.itemName);
+                    setDefaultPriceInput(centsToDollarsInput(item.defaultPriceCents));
+                    setItemTaxCategory(item.taxCategory);
+                  }}
+                >
+                  Edit
+                </button>
+                <button
+                  onClick={async () => {
+                    await removeSavedBillingItem(item.id);
+                    setSavedItems(await fetchSavedBillingItems());
+                    setMessage('Saved billing item removed.');
+                  }}
+                >
+                  Delete
+                </button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
 
       <h3>Backup settings</h3>
       <div className="header-grid">

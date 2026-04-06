@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { addCustomer, searchCustomers } from './services/customerRepository';
+import { addCustomer, editCustomer, searchCustomers } from './services/customerRepository';
 import { Customer } from '../../lib/types/entities';
 
 export function CustomersScreen(): JSX.Element {
@@ -11,6 +11,7 @@ export function CustomersScreen(): JSX.Element {
   const [state, setState] = useState('');
   const [zip, setZip] = useState('');
   const [email, setEmail] = useState('');
+  const [editingId, setEditingId] = useState<number | null>(null);
 
   const reload = async (): Promise<void> => {
     const list = await searchCustomers(search);
@@ -21,15 +22,44 @@ export function CustomersScreen(): JSX.Element {
     reload();
   }, [search]);
 
-  const create = async (): Promise<void> => {
-    if (!businessName || !billingAddress1 || !city || !state || !zip) return;
-    await addCustomer({ businessName, billingAddress1, city, state, zip, email });
+  const clearForm = (): void => {
     setBusinessName('');
     setBillingAddress1('');
     setCity('');
     setState('');
     setZip('');
     setEmail('');
+    setEditingId(null);
+  };
+
+  const startEdit = (customer: Customer): void => {
+    setEditingId(customer.id);
+    setBusinessName(customer.businessName);
+    setBillingAddress1(customer.billingAddress1);
+    setCity(customer.city);
+    setState(customer.state);
+    setZip(customer.zip);
+    setEmail(customer.email ?? '');
+  };
+
+  const save = async (): Promise<void> => {
+    if (!businessName || !billingAddress1 || !city || !state || !zip) return;
+
+    if (editingId) {
+      await editCustomer({
+        id: editingId,
+        businessName,
+        billingAddress1,
+        city,
+        state,
+        zip,
+        email
+      });
+    } else {
+      await addCustomer({ businessName, billingAddress1, city, state, zip, email });
+    }
+
+    clearForm();
     await reload();
   };
 
@@ -43,7 +73,7 @@ export function CustomersScreen(): JSX.Element {
         </label>
       </div>
 
-      <h3>Add customer</h3>
+      <h3>{editingId ? 'Edit customer' : 'Add customer'}</h3>
       <div className="header-grid">
         <input placeholder="Business name" value={businessName} onChange={(e) => setBusinessName(e.target.value)} />
         <input placeholder="Billing address 1" value={billingAddress1} onChange={(e) => setBillingAddress1(e.target.value)} />
@@ -52,7 +82,10 @@ export function CustomersScreen(): JSX.Element {
         <input placeholder="ZIP" value={zip} onChange={(e) => setZip(e.target.value)} />
         <input placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} />
       </div>
-      <button onClick={create}>Save customer</button>
+      <div className="row-gap">
+        <button onClick={save}>{editingId ? 'Update customer' : 'Save customer'}</button>
+        {editingId && <button onClick={clearForm}>Cancel edit</button>}
+      </div>
 
       <h3>Customer list</h3>
       <table className="invoice-table">
@@ -63,6 +96,7 @@ export function CustomersScreen(): JSX.Element {
             <th>City/State</th>
             <th>ZIP</th>
             <th>Email</th>
+            <th></th>
           </tr>
         </thead>
         <tbody>
@@ -75,6 +109,9 @@ export function CustomersScreen(): JSX.Element {
               </td>
               <td>{customer.zip}</td>
               <td>{customer.email ?? '-'}</td>
+              <td>
+                <button onClick={() => startEdit(customer)}>Edit</button>
+              </td>
             </tr>
           ))}
         </tbody>

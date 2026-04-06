@@ -1,6 +1,7 @@
 export type SoftwareType = 'IMS' | 'SKS';
 export type InvoiceStatus = 'Draft' | 'Sent to Client' | 'Partially Paid' | 'Paid' | 'Overdue' | 'Void';
-export type TaxTreatment = 'NON_TAXABLE' | 'RATE_100' | 'RATE_635';
+export type TaxCategory = 'NON_TAXABLE' | 'RATE_100' | 'RATE_635';
+export type DiscountType = 'NONE' | 'PERCENT' | 'FIXED';
 
 export interface Customer {
   id: number;
@@ -14,9 +15,18 @@ export interface Customer {
   email: string | null;
   phone: string | null;
   notes: string | null;
-  defaultTaxTreatment: TaxTreatment;
+  defaultTaxTreatment: TaxCategory;
   defaultSoftwareType: SoftwareType | null;
   isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SavedBillingItem {
+  id: number;
+  itemName: string;
+  defaultPriceCents: number;
+  taxCategory: TaxCategory;
   createdAt: string;
   updatedAt: string;
 }
@@ -28,8 +38,11 @@ export interface InvoiceLineItem {
   description: string;
   quantity: string;
   unitPriceCents: number;
+  discountType: DiscountType;
+  discountValue: number;
+  taxCategory: TaxCategory;
   lineSubtotalCents: number;
-  isTaxable: boolean;
+  lineTaxCents: number;
 }
 
 export interface Invoice {
@@ -42,7 +55,6 @@ export interface Invoice {
   invoiceDate: string;
   dueDate: string;
   status: InvoiceStatus;
-  taxTreatment: TaxTreatment;
   billingNameSnapshot: string;
   billingContactSnapshot: string | null;
   billingAddress1Snapshot: string;
@@ -60,7 +72,6 @@ export interface Invoice {
   paymentsTotalCents: number;
   balanceDueCents: number;
   sentAt: string | null;
-  lastEmailedAt: string | null;
   voidedAt: string | null;
   pdfPath: string | null;
   pdfGeneratedAt: string | null;
@@ -105,7 +116,6 @@ export interface InvoiceDraftPayload {
   invoiceDate: string;
   dueDate: string;
   statusIntent: 'Draft' | 'Sent to Client';
-  taxTreatment: TaxTreatment;
   notes: string;
   billingNameSnapshot: string;
   billingContactSnapshot: string;
@@ -120,7 +130,9 @@ export interface InvoiceDraftPayload {
     description: string;
     quantity: string;
     unitPriceCents: number;
-    isTaxable: boolean;
+    discountType: DiscountType;
+    discountValue: number;
+    taxCategory: TaxCategory;
   }>;
 }
 
@@ -132,7 +144,6 @@ export interface InvoiceListFilters {
   paymentState: 'ALL' | 'PAID' | 'UNPAID';
 }
 
-
 export interface DocumentSettings {
   businessName: string;
   businessAddress1: string;
@@ -140,7 +151,6 @@ export interface DocumentSettings {
   businessCity: string;
   businessState: string;
   businessZip: string;
-  logoAssetPath: string | null;
   invoiceFooterNotes: string | null;
 }
 
@@ -203,21 +213,6 @@ export interface ReportBundle {
   aging: Array<{ bucket: string; balanceDueCents: number; invoiceCount: number }>;
   customers: Array<{ customerName: string; invoiceCount: number; totalBilledCents: number; totalPaidCents: number; outstandingCents: number }>;
   softwareTypes: Array<{ softwareType: string; invoiceCount: number; totalBilledCents: number; totalPaidCents: number; outstandingCents: number }>;
-}
-
-export interface EmailSettings {
-  subjectTemplate: string;
-  bodyTemplate: string;
-}
-
-export interface PrepareEmailResult {
-  recipient: string;
-  subject: string;
-  body: string;
-  mailClientOpened: boolean;
-  attachmentAutomated: boolean;
-  pdfOpenedForManualAttach: boolean;
-  note: string;
 }
 
 export interface CsvExportResult {
