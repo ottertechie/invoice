@@ -66,8 +66,13 @@ pub fn render_invoice_pdf(
         .add_builtin_font(BuiltinFont::HelveticaBold)
         .map_err(|err| format!("Unable to load PDF font: {err}"))?;
 
-    let logo_top_y = 282.0;
-    let mut header_left_y = 282.0;
+    let header_top_y = 282.0;
+    let logo_x = 14.0;
+    let logo_max_width_mm = 14.0;
+    let logo_max_height_mm = 14.0;
+    let business_x = 32.0;
+    let business_name_y = 281.0;
+    let mut logo_bottom_y = header_top_y;
 
     if let Some(logo_path) = &data.logo_path {
         if let Ok(reader) = ImageReader::open(logo_path) {
@@ -77,22 +82,24 @@ pub fn render_invoice_pdf(
                     let dpi = 300.0;
                     let base_width_mm = (width / dpi) * 25.4;
                     let base_height_mm = (height / dpi) * 25.4;
-                    let scale = (55.0 / base_width_mm).min(22.0 / base_height_mm).max(0.01);
+                    let scale = (logo_max_width_mm / base_width_mm)
+                        .min(logo_max_height_mm / base_height_mm)
+                        .max(0.01);
                     let image = Image::from_dynamic_image(&decoded);
                     let rendered_height = base_height_mm * scale;
+                    logo_bottom_y = header_top_y - rendered_height;
 
                     image.add_to_layer(
                         layer.clone(),
                         ImageTransform {
-                            translate_x: Some(Mm(14.0_f32)),
-                            translate_y: Some(Mm((logo_top_y - rendered_height) as f32)),
+                            translate_x: Some(Mm(logo_x as f32)),
+                            translate_y: Some(Mm((header_top_y - rendered_height) as f32)),
                             rotate: None,
                             scale_x: Some(scale as f32),
                             scale_y: Some(scale as f32),
                             dpi: Some(dpi as f32),
                         },
                     );
-                    header_left_y = (logo_top_y - rendered_height - 6.0).max(250.0);
                 }
             }
         }
@@ -101,15 +108,22 @@ pub fn render_invoice_pdf(
     layer.use_text(
         &data.business_name,
         13.0,
-        Mm(14.0_f32),
-        Mm(header_left_y as f32),
+        Mm(business_x as f32),
+        Mm(business_name_y as f32),
         &bold_font,
     );
-    let mut business_y = header_left_y - 6.0;
+    let mut business_y = business_name_y - 6.0;
     for line in &data.business_address_lines {
-        layer.use_text(line, 9.0, Mm(14.0_f32), Mm(business_y as f32), &regular_font);
+        layer.use_text(
+            line,
+            9.0,
+            Mm(business_x as f32),
+            Mm(business_y as f32),
+            &regular_font,
+        );
         business_y -= 4.5;
     }
+    let business_block_bottom = business_y + 4.5;
 
     layer.use_text("INVOICE", 24.0, Mm(146.0_f32), Mm(282.0_f32), &bold_font);
     layer.use_text(
@@ -141,10 +155,15 @@ pub fn render_invoice_pdf(
         &regular_font,
     );
 
-    draw_separator(&layer, 248.0);
+    let right_block_bottom = 254.0;
+    let header_bottom = logo_bottom_y.min(business_block_bottom).min(right_block_bottom);
+    let header_divider_y = (header_bottom - 7.0).max(244.0);
 
-    layer.use_text("Bill To", 10.5, Mm(14.0_f32), Mm(242.0_f32), &bold_font);
-    let mut bill_y = 236.0;
+    draw_separator(&layer, header_divider_y);
+
+    let bill_to_title_y = header_divider_y - 8.0;
+    layer.use_text("Bill To", 10.5, Mm(14.0_f32), Mm(bill_to_title_y as f32), &bold_font);
+    let mut bill_y = bill_to_title_y - 6.0;
     for line in &data.bill_to_lines {
         layer.use_text(line, 9.0, Mm(14.0_f32), Mm(bill_y as f32), &regular_font);
         bill_y -= 4.5;
